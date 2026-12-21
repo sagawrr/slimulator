@@ -1,0 +1,533 @@
+package android
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestPatchConfig(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.ini")
+	orig := "hw.ramSize=2048\nhw.ramSize=4096\nskin.path=/x\nfoo=bar\n"
+	if err := os.WriteFile(p, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := patchConfig(p, Profiles[0]); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if !strings.Contains(s, "hw.ramSize=1024") ||
+		strings.Contains(s, "skin.path") ||
+		!strings.Contains(s, "foo=bar") ||
+		!strings.Contains(s, "hw.audioOutput=no") ||
+		!strings.Contains(s, "hw.gpu.mode="+gpuMode()) {
+		t.Errorf("unexpected config:\n%s", s)
+	}
+	for _, want := range []string{
+		"hw.gpu.enabled=yes",
+		"vm.heapSize=256",
+		"hw.sensors.light=no",
+		"hw.accelerometer_uncalibrated=no",
+		"hw.sensors.gyroscope_uncalibrated=no",
+		"hw.sensors.magnetic_field_uncalibrated=no",
+		"hw.sdCard=no",
+		"firstboot.bootFromDownloadableSnapshot=no",
+		"firstboot.bootFromLocalSnapshot=no",
+		"firstboot.saveToLocalSnapshot=no",
+		"disk.dataPartition.size=6G",
+		"hw.cpu.ncore=1",
+		"hw.lcd.width=720",
+		"hw.lcd.height=1280",
+		"hw.lcd.density=280",
+	} {
+		if !strings.Contains(s, want+"\n") {
+			t.Errorf("patched config missing %q:\n%s", want, s)
+		}
+	}
+	if got := strings.Count(s, "hw.ramSize="); got != 1 {
+		t.Errorf("expected hw.ramSize= once (deduplicated), got %d:\n%s", got, s)
+	}
+	// Ensure atomic write left no temp files behind.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "config.ini" {
+		t.Errorf("unexpected files in dir after atomic write: %v", entries)
+	}
+}
+
+func TestPatchConfigLongLinesAndScannerError(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.ini")
+
+	// Line > 64 KiB (default bufio.Scanner limit) but < 1 MiB must succeed.
+	longVal := strings.Repeat("a", 128*1024)
+	if err := os.WriteFile(p, []byte("custom.blob="+longVal+"\nhw.ramSize=2048\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := patchConfig(p, Profiles[0]); err != nil {
+		t.Fatalf("patchConfig failed on 128 KiB line: %v", err)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "custom.blob="+longVal) || !strings.Contains(string(b), "hw.ramSize=1024") {
+		t.Errorf("long line or override missing after patchConfig")
+	}
+
+	// Line > 1 MiB must return scanner error and leave original file intact.
+	tooLong := "custom.huge=" + strings.Repeat("b", (1<<20)+1024) + "\n"
+	if err := os.WriteFile(p, []byte(tooLong), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := patchConfig(p, Profiles[0]); err == nil {
+		t.Fatal("expected error for line exceeding 1 MiB scanner buffer, got nil")
+	}
+	after, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != tooLong {
+		t.Errorf("original file was modified on scanner error")
+	}
+}
+
+func TestSnapshotReplyOK(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"OK", true},
+		{"OK\r\n", true},
+		{"ok\n", true},
+		{"avd snapshot save\nOK\n", true},
+		{"KO:", false},
+		{"KO: avd snapshot", false},
+		{"KO: not ok", false},
+		{"ko: failed\nOK\n", false},
+		{"OK\nKO: late error\n", false},
+		{"avd snapshot", false},
+		{"", false},
+		{"   \r\n  ", false},
+	}
+	for _, tc := range cases {
+		if got := snapshotReplyOK(tc.in); got != tc.want {
+			t.Errorf("snapshotReplyOK(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestParseDisabledCount(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want int
+	}{
+		{"empty", "", 0},
+		{"blanks_and_errors", "\n  \r\nError: something\nWARNING: foo\n", 0},
+		{"crlf_and_mixed", "package:com.android.camera2\r\n\r\npackage:com.android.music\r\nwarning: ignored\r\npackage:com.android.egg\n", 3},
+		{"leading_spaces", "  package:com.a.b  \npackage:com.c.d\n", 2},
+	}
+	for _, tc := range cases {
+		if got := parseDisabledCount(tc.in); got != tc.want {
+			t.Errorf("%s: parseDisabledCount = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestParseMeminfo(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty", "", ""},
+		{"malformed_no_value", "MemTotal:\nMemAvailable:\n", ""},
+		{"garbage", "foo\nbar baz\n", ""},
+		{"only_total", "MemTotal:       1536000 kB\n", "total 1536000 kB"},
+		{"only_avail", "MemAvailable:    812345 kB\n", "available 812345 kB"},
+		{"both", "MemTotal:       1536000 kB\nMemFree:        100000 kB\nMemAvailable:    812345 kB\n", "total 1536000 kB, available 812345 kB"},
+	}
+	for _, tc := range cases {
+		if got := parseMeminfo(tc.in); got != tc.want {
+			t.Errorf("%s: parseMeminfo = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestParseLinuxProcMem(t *testing.T) {
+	smaps := "55a00000-7fff0000 ---p 00000000 00:00 0 [rollup]\nRss:              600000 kB\nPss:              512000 kB\n"
+	if got := parseLinuxProcMem(smaps, ""); got != "512000 kB" {
+		t.Errorf("got %q, want 512000 kB", got)
+	}
+	status := "Name:\tqemu-system-x86\nVmRSS:\t  420000 kB\n"
+	if got := parseLinuxProcMem("", status); got != "420000 kB" {
+		t.Errorf("got %q, want 420000 kB", got)
+	}
+	if got := parseLinuxProcMem("Pss:\n", "VmRSS:\n"); got != "" {
+		t.Errorf("malformed proc mem should return empty, got %q", got)
+	}
+}
+
+func TestMatchEmulatorPID(t *testing.T) {
+	psOut := strings.Join([]string{
+		"  101 /usr/bin/python3 script.py -avd slimulator-android-slim",
+		"  202 /sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd slimulator-android-slim-2 -lowram",
+		"  303 /sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd slimulator-android-slim -lowram",
+		"  404 /sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd=slimulator-android-google -lowram",
+	}, "\n")
+
+	if got := matchEmulatorPID(psOut, "slimulator-android-slim"); got != "303" {
+		t.Errorf("slim PID = %q, want 303 (must not match prefix slim-2)", got)
+	}
+	if got := matchEmulatorPID(psOut, "slimulator-android-slim-2"); got != "202" {
+		t.Errorf("slim-2 PID = %q, want 202", got)
+	}
+	if got := matchEmulatorPID(psOut, "slimulator-android-google"); got != "404" {
+		t.Errorf("google PID = %q, want 404", got)
+	}
+	if got := matchEmulatorPID(psOut, "nonexistent"); got != "" {
+		t.Errorf("nonexistent PID = %q, want empty", got)
+	}
+}
+
+func TestKeepDelta(t *testing.T) {
+	trimPkgs := []string{"com.a.one", "com.a.two", "com.a.three", "com.a.four"}
+
+	// Identical keep -> no delta.
+	en, dis := keepDelta(trimPkgs, []string{"com.a.one"}, []string{"com.a.one"})
+	if len(en) != 0 || len(dis) != 0 {
+		t.Errorf("identical keep: got enable=%v disable=%v, want empty", en, dis)
+	}
+
+	// Baked with {one, two}, want {two, three, unknown} -> enable {three}, disable {one}.
+	en, dis = keepDelta(trimPkgs, []string{"com.a.one", "com.a.two"}, []string{"com.a.two", "com.a.three", "com.other.pkg"})
+	if strings.Join(en, ",") != "com.a.three" {
+		t.Errorf("toEnable = %v, want [com.a.three]", en)
+	}
+	if strings.Join(dis, ",") != "com.a.one" {
+		t.Errorf("toDisable = %v, want [com.a.one]", dis)
+	}
+
+	// Legacy baked (empty keep) -> want {one, four} -> enable {one, four}, disable empty.
+	en, dis = keepDelta(trimPkgs, nil, []string{"com.a.one", "com.a.four"})
+	if strings.Join(en, ",") != "com.a.one,com.a.four" || len(dis) != 0 {
+		t.Errorf("legacy delta: enable=%v disable=%v", en, dis)
+	}
+}
+
+func TestBakedMetaReadWriteAndHasSnapshot(t *testing.T) {
+	home := t.TempDir()
+	avdDir := filepath.Join(home, "avds")
+	t.Setenv("HOME", home)
+	t.Setenv("ANDROID_AVD_HOME", avdDir)
+
+	p := Profiles[0]
+
+	// Legacy plain-text marker parsing.
+	m, ok := parseBakedMeta([]byte(GoldenSnapshot + "\n"))
+	if !ok || m.Snapshot != GoldenSnapshot || len(m.Keep) != 0 {
+		t.Fatalf("legacy parse failed: %+v ok=%v", m, ok)
+	}
+	if _, ok := parseBakedMeta([]byte("bogus\n")); ok {
+		t.Error("expected bogus marker to fail")
+	}
+	if _, ok := parseBakedMeta([]byte(`{"snapshot":""}`)); ok {
+		t.Error("expected empty snapshot JSON to fail")
+	}
+
+	// JSON write + read roundtrip.
+	want := bakedMeta{
+		Snapshot: GoldenSnapshot,
+		API:      "37.2",
+		Keep:     []string{"com.b.two", "com.a.one", "com.a.one"},
+		LowCPU:   true,
+	}
+	if err := writeBakedMeta(p, want); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readBakedMeta(p)
+	if !ok {
+		t.Fatal("readBakedMeta returned false")
+	}
+	if got.Snapshot != GoldenSnapshot || got.API != "37.2" || !got.LowCPU || strings.Join(got.Keep, ",") != "com.a.one,com.b.two" {
+		t.Errorf("roundtrip mismatch: got %+v", got)
+	}
+
+	// Marker exists, but snapshot dir does not -> hasSnapshot must be false.
+	if hasSnapshot(p) {
+		t.Error("hasSnapshot should be false when snapshot dir is missing")
+	}
+
+	// Empty snapshot dir -> still false.
+	sdir := snapshotDir(p)
+	if err := os.MkdirAll(sdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if hasSnapshot(p) {
+		t.Error("hasSnapshot should be false when snapshot dir is empty")
+	}
+
+	// Non-empty snapshot dir -> true.
+	if err := os.WriteFile(filepath.Join(sdir, "snapshot.pb"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !hasSnapshot(p) {
+		t.Error("hasSnapshot should be true when marker and non-empty snapshot dir exist")
+	}
+}
+
+func TestSnapshotCompatible(t *testing.T) {
+	meta := bakedMeta{Snapshot: GoldenSnapshot, API: "37.2", LowCPU: false}
+
+	if ok, _ := snapshotCompatible(meta, Options{}); !ok {
+		t.Error("matching API/LowCPU should be compatible")
+	}
+	if ok, _ := snapshotCompatible(meta, Options{API: "37.2"}); !ok {
+		t.Error("explicit matching API should be compatible")
+	}
+	if ok, reason := snapshotCompatible(meta, Options{API: "36"}); ok || reason == "" {
+		t.Errorf("API mismatch should be incompatible, got ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := snapshotCompatible(meta, Options{LowCPU: true}); ok || reason == "" {
+		t.Errorf("LowCPU mismatch should be incompatible, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Legacy plain-text marker: no recorded API, LowCPU=false.
+	legacy, ok := parseBakedMeta([]byte(GoldenSnapshot + "\n"))
+	if !ok {
+		t.Fatal("legacy marker parse failed")
+	}
+	if ok, _ := snapshotCompatible(legacy, Options{}); !ok {
+		t.Error("legacy marker with default options should be compatible")
+	}
+	if ok, _ := snapshotCompatible(legacy, Options{LowCPU: true}); ok {
+		t.Error("legacy marker with LowCPU=true should be incompatible")
+	}
+}
+
+func TestTrimLists(t *testing.T) {
+	lists := map[string]map[string]bool{}
+	for _, p := range Profiles {
+		l := trimList(p)
+		if len(l) < 30 {
+			t.Errorf("%s: trim list too short (%d)", p.Name, len(l))
+		}
+		seen := make(map[string]bool, len(l))
+		for _, pkg := range l {
+			if !validPkgName(pkg) {
+				t.Errorf("%s: invalid package name %q", p.Name, pkg)
+			}
+			if seen[pkg] {
+				t.Errorf("%s: duplicate package %s", p.Name, pkg)
+			}
+			seen[pkg] = true
+			// The home screen and core UI must never be trimmed.
+			for _, bad := range []string{"com.android.systemui", "com.google.android.gms", "com.android.settings", "nexuslauncher", "com.android.phone"} {
+				if pkg == bad || strings.HasSuffix(pkg, bad) {
+					t.Errorf("%s trims essential package %s", p.Name, pkg)
+				}
+			}
+		}
+		lists[p.Trim] = seen
+	}
+	// google must be a superset of slim.
+	for pkg := range lists["slim"] {
+		if !lists["google"][pkg] {
+			t.Errorf("google trim list missing slim package %s", pkg)
+		}
+	}
+}
+
+func TestSDKAndCmdlineToolDiscovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable bit test")
+	}
+	sdk := t.TempDir()
+	t.Setenv("ANDROID_HOME", sdk)
+	t.Setenv("ANDROID_SDK_ROOT", "/ignored")
+	t.Setenv("PATH", "")
+
+	if got := SDK(); got != sdk {
+		t.Fatalf("SDK() = %q, want %q", got, sdk)
+	}
+
+	// Create versioned cmdline-tools 9.0 and 12.0 (no latest) -> must pick 12.0.
+	mkExec := func(rel string, mode os.FileMode) string {
+		full := filepath.Join(sdk, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("#!/bin/sh\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		return full
+	}
+	mkExec("cmdline-tools/9.0/bin/avdmanager", 0o755)
+	p12 := mkExec("cmdline-tools/12.0/bin/avdmanager", 0o755)
+	mkExec("cmdline-tools/12.0/bin/sdkmanager", 0o755)
+	// Non-executable adb should fail Doctor.
+	mkExec("platform-tools/adb", 0o644)
+	mkExec("emulator/emulator", 0o755)
+
+	gotAvd, ok := findCmdlineTool("avdmanager")
+	if !ok || gotAvd != p12 {
+		t.Errorf("findCmdlineTool(avdmanager) = %q, %v; want %q, true", gotAvd, ok, p12)
+	}
+
+	probs := Doctor()
+	if len(probs) != 1 || !strings.Contains(probs[0], "adb") {
+		t.Errorf("Doctor() = %v, want single problem for non-executable adb", probs)
+	}
+
+	// Make adb executable -> Doctor should report 0 problems.
+	if err := os.Chmod(filepath.Join(sdk, "platform-tools/adb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if probs := Doctor(); len(probs) != 0 {
+		t.Errorf("Doctor() = %v, want empty", probs)
+	}
+}
+
+func TestStatusWith(t *testing.T) {
+	home := t.TempDir()
+	avdDir := filepath.Join(home, "avds")
+	t.Setenv("HOME", home)
+	t.Setenv("ANDROID_AVD_HOME", avdDir)
+	p := Profiles[0]
+
+	// adb error must be surfaced, not falsely "stopped".
+	if got := StatusWith(p, nil, errors.New("adb daemon failed")); !strings.Contains(got, "adb error") {
+		t.Errorf("StatusWith on adbErr = %q, want adb error surfaced", got)
+	}
+
+	// Not set up.
+	if got := StatusWith(p, map[string]string{}, nil); got != "not set up" {
+		t.Errorf("StatusWith not set up = %q", got)
+	}
+
+	// AVD exists, no snapshot.
+	if err := os.MkdirAll(filepath.Join(avdDir, p.AVD+".avd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := StatusWith(p, map[string]string{}, nil); got != "stopped" {
+		t.Errorf("StatusWith stopped = %q", got)
+	}
+	if got := StatusWith(p, map[string]string{p.AVD: "emulator-5554"}, nil); got != "running (emulator-5554)" {
+		t.Errorf("StatusWith running = %q", got)
+	}
+
+	// Marker + non-empty snapshot dir -> snapshot ready.
+	_ = writeBakedMeta(p, bakedMeta{Snapshot: GoldenSnapshot})
+	_ = os.MkdirAll(snapshotDir(p), 0o755)
+	_ = os.WriteFile(filepath.Join(snapshotDir(p), "snapshot.pb"), []byte("1"), 0o644)
+	if got := StatusWith(p, map[string]string{}, nil); got != "stopped (snapshot ready)" {
+		t.Errorf("StatusWith stopped snapshot = %q", got)
+	}
+	if got := StatusWith(p, map[string]string{p.AVD: "emulator-5554"}, nil); got != "running (emulator-5554, snapshot ready)" {
+		t.Errorf("StatusWith running snapshot = %q", got)
+	}
+}
+
+func TestMockAdbRunningSerialsSetupAndDown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock script test")
+	}
+	sdk := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("ANDROID_HOME", sdk)
+	t.Setenv("HOME", home)
+	t.Setenv("ANDROID_AVD_HOME", filepath.Join(home, "avds"))
+
+	adbPath := filepath.Join(sdk, "platform-tools", "adb")
+	if err := os.MkdirAll(filepath.Dir(adbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+if [ "$1" = "devices" ]; then
+  printf "List of devices attached\nemulator-5554\tdevice\nemulator-5556\toffline\nemulator-5558\tdevice\n"
+  exit 0
+fi
+if [ "$1" = "-s" ] && [ "$2" = "emulator-5554" ] && [ "$3" = "emu" ] && [ "$4" = "avd" ]; then
+  printf "slimulator-android-slim\nOK\n"
+  exit 0
+fi
+if [ "$1" = "-s" ] && [ "$2" = "emulator-5558" ] && [ "$3" = "emu" ] && [ "$4" = "avd" ]; then
+  printf "slimulator-android-google\nOK\n"
+  exit 0
+fi
+if [ "$1" = "-s" ] && [ "$3" = "emu" ] && [ "$4" = "kill" ]; then
+  printf "KO: cannot kill\n"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(adbPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	serials, err := RunningSerials(ctx)
+	if err != nil {
+		t.Fatalf("RunningSerials: %v", err)
+	}
+	if serials["slimulator-android-slim"] != "emulator-5554" || serials["slimulator-android-google"] != "emulator-5558" || len(serials) != 2 {
+		t.Errorf("unexpected serials: %v", serials)
+	}
+
+	// Setup must refuse to overwrite a running AVD.
+	if err := Setup(ctx, Profiles[0], Options{}); err == nil || !strings.Contains(err.Error(), "run down") {
+		t.Errorf("Setup on running AVD: err=%v, want 'run down' error", err)
+	}
+
+	// Down must surface KO: reply from emu kill.
+	if err := Down(ctx, Profiles[0]); err == nil || !strings.Contains(err.Error(), "KO:") {
+		t.Errorf("Down on KO reply: err=%v, want KO error", err)
+	}
+}
+
+func TestUpEmulatorImmediateCrashReportsLogTail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock script test")
+	}
+	sdk := t.TempDir()
+	home := t.TempDir()
+	avdDir := filepath.Join(home, "avds")
+	t.Setenv("ANDROID_HOME", sdk)
+	t.Setenv("HOME", home)
+	t.Setenv("ANDROID_AVD_HOME", avdDir)
+
+	p := Profiles[0]
+	if err := os.MkdirAll(filepath.Join(avdDir, p.AVD+".avd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mock adb: no running emulators.
+	adbPath := filepath.Join(sdk, "platform-tools", "adb")
+	_ = os.MkdirAll(filepath.Dir(adbPath), 0o755)
+	_ = os.WriteFile(adbPath, []byte("#!/bin/sh\necho 'List of devices attached'\n"), 0o755)
+
+	// Mock emulator: prints error and exits immediately.
+	emuPath := filepath.Join(sdk, "emulator", "emulator")
+	_ = os.MkdirAll(filepath.Dir(emuPath), 0o755)
+	_ = os.WriteFile(emuPath, []byte("#!/bin/sh\necho 'FATAL: gpu init failed' >&2\nexit 1\n"), 0o755)
+
+	err := Up(context.Background(), p, Options{Headless: true})
+	if err == nil {
+		t.Fatal("expected Up to fail when emulator crashes immediately")
+	}
+	if !strings.Contains(err.Error(), "FATAL: gpu init failed") {
+		t.Errorf("expected log tail in error, got: %v", err)
+	}
+}

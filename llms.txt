@@ -1,0 +1,21 @@
+# slimulator
+
+> Zero-dependency Go CLI that boots slim Android emulators and iOS simulators: snapshot-restored boots in ~4 s, ~2.25 GB Android / 672 MB iOS footprints, debloated with golden snapshots, and single-APK runs via Google apksim with no emulator.
+
+slimulator gives you one command per pre-tuned profile: `setup` creates the
+AVD/simulator, `bake` cold-boots and slims Android into a golden snapshot,
+`up` boots it headlessly in seconds and prints a device id, `measure` reports
+host memory/CPU, and `apksim` runs one APK natively in ~200 MB. Every command
+speaks a stable JSON envelope for agents and CI.
+
+## Docs
+
+- [README.md](README.md): overview, measured results, requirements, quick start, CLI reference
+- [AGENTS.md](AGENTS.md): guide for coding agents working on the slimulator repo (architecture, CLI contract, hard-won gotchas)
+- [docs/agents.md](docs/agents.md): using slimulator from AI agents and CI (JSON envelope, exit codes, recipes, GitHub Actions)
+- [skills/slimulator/SKILL.md](skills/slimulator/SKILL.md): the embedded agent skill (`slimulator skill` prints it; `slimulator skill setup` installs it)
+- [CONTRIBUTING.md](CONTRIBUTING.md): development setup, test suite, PR guidelines
+
+## Optional
+
+- [LICENSE](LICENSE): MIT license

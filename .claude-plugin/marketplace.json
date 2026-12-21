@@ -1,0 +1,14 @@
+{
+  "name": "slimulator",
+  "owner": {
+    "name": "slimulator contributors"
+  },
+  "plugins": [
+    {
+      "name": "slimulator",
+      "source": "./",
+      "description": "Slim Android emulators and iOS simulators from one CLI: snapshot-restored ~4 s boots, ~2.25 GB Android / 672 MB iOS, and single-APK runs via Google apksim with no emulator. Agent- and CI-ready with JSON output.",
+      "category": "development"
+    }
+  ]
+}
