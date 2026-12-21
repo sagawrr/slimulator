@@ -1,15 +1,14 @@
 # slimulator agent guide
 
-`slimulator` boots light Android emulators and iOS simulators, restores them
-from a golden snapshot in ~4 s, measures them, and runs one APK natively via
-Google apksim (~200 MB, no emulator).
+`slimulator` boots and measures lightweight Android emulators and iOS simulators.
+It can also run one APK via Google apksim (~200 MB, no emulator).
 
 ## Profiles
 
 | Profile | Platform | What it runs | Footprint |
 |---|---|---|---|
-| `android-slim` | Android | Latest Android (API 37.2), AOSP ATD, 1024 MB RAM, 1 core, 56 packages disabled | ~2.25 GB, ~4 s snapshot boot |
-| `android-google` | Android | Latest Android + Google APIs, 1280 MB RAM, 1 core, 96 packages disabled | ~3.2 GB |
+| `android-slim` | Android | Latest Android (API 37.2), AOSP ATD, 1024 MB RAM, 1 core, 56 packages disabled | ~2.25 GB |
+| `android-google` | Android | Latest Android + Google APIs, 1280 MB RAM, 1 core, 96–97 packages disabled | ~3.2 GB |
 | `iphone-18` | iOS | Latest iOS on iPhone 18 Pro, 254 daemons disabled | ~672 MB |
 | `iphone-duo` | iOS | Latest iOS on iPhone Duo, 254 daemons disabled | — |
 | `apksim <app.apk>` | host | One APK on host ART via Google apksim, no emulator | ~200 MB |
@@ -18,15 +17,20 @@ Groups: `android`, `ios`, `all`.
 
 ## Golden rules
 
-- Always pass `--json` when driving slimulator from an agent. stdout is exactly
-  one JSON document; progress goes to stderr. Parse stdout only.
-- `up` is idempotent: an already-running profile is left as is.
+- Parse stdout only. `--json` returns one envelope, including for help and usage
+  errors. `logs -f --json` streams one JSON event per line. Progress goes to stderr.
+- Android `up` waits for boot and the package manager, even on reused devices.
+  Match `--api` and `--low-cpu` to `bake` for snapshot boots. iOS may restart
+  for daemon changes.
+- Setup preserves compatible AVDs. `setup --recreate` erases Android data and
+  snapshots. Use it only for an explicitly requested reset after backing up.
 - Headless is automatic for agents, CI, and non-terminal stdout. Do not pass
   `--headless`; pass `--window` only if the user explicitly wants to see it.
   (`SLIMULATOR_HEADLESS=1` / `0` forces it.)
-- Give `setup`, `bake`, and `up` a 5-minute tool timeout, or pass `--timeout 5m`
-  (exit 124 on timeout).
-- Never run two `up` commands for the same profile at the same time.
+- Allow time for image downloads in the runner. Only `up` and `bake` accept
+  `--timeout 5m` (exit 124 on timeout).
+- Avoid simultaneous changes to one profile. On macOS and Linux a conflict
+  returns a retryable error. Wait for the first command to finish.
 - Do not edit trim lists in the repo; use `--keep <items>` instead.
 - `--json` and `-q` work on any command, before or after it. `apksim` is a raw
   passthrough: its output and flags belong to the underlying `android apksim`.
@@ -37,7 +41,7 @@ Groups: `android`, `ios`, `all`.
 slimulator doctor --json          # {"ok":true,"problems":[]} when ready
 slimulator setup android-slim     # create AVD / simulator (downloads images if needed)
 slimulator bake  android-slim     # Android only: cold boot, slim, save golden snapshot
-slimulator up    android-slim     # ~4 s from snapshot (cold boot without one)
+slimulator up    android-slim     # restore a compatible snapshot or cold boot
 ```
 
 iOS profiles need no `bake`: `slimulator setup iphone-18 && slimulator up iphone-18`.
@@ -91,7 +95,7 @@ xcrun simctl uninstall "$UDID" com.example.app
 # One APK, no emulator (~200 MB, ~0.5 s to first frame)
 slimulator apksim path/to/app.apk --headless --timeout 30
 slimulator apksim path/to/app.apk --headless --timeout 30 --instance demo
-slimulator apksim -- screenshot demo shot.png
+slimulator apksim screenshot demo shot.png
 ```
 
 `apksim` flags: `--headless`, `--timeout SEC`, `--profile phone|tablet|foldable|phone-small`,
@@ -129,6 +133,8 @@ slimulator help <command>         # flags and examples for one command
 | `not_set_up` (exit 3) | `slimulator setup <profile>` |
 | `not_running` (exit 3) | `slimulator up <profile>` |
 | Need a package or daemon kept | Pass `--keep <items>` to `up` (and `bake` for Android) |
+| Device panel cannot identify a running emulator | Keep `HOME` consistent across the emulator and device tools. Set `ANDROID_AVD_HOME` to isolate AVD files. Check `slimulator status --json`. |
+| Blank `android-slim` screenshot | Open the app first. If the device predates the update, restart it with `slimulator down android-slim` and `slimulator up android-slim` when safe. Existing snapshots work. |
 | Want stock behavior back | `slimulator restore <profile>` |
 | iOS logs | `xcrun simctl spawn "$UDID" log show --last 1m --style compact` |
 | Missing tools | `slimulator doctor --json`, fix `problems[].message` |

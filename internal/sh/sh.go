@@ -5,8 +5,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,6 +18,31 @@ const (
 	maxCmdDisplay    = 200
 	maxOutDisplay    = 512
 )
+
+type progressKey struct{}
+
+type progressWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.w.Write(b)
+}
+
+// WithProgress routes concurrent platform diagnostics to a command-local writer.
+func WithProgress(ctx context.Context, w io.Writer) context.Context {
+	return context.WithValue(ctx, progressKey{}, &progressWriter{w: w})
+}
+
+func Progress(ctx context.Context) io.Writer {
+	if w, ok := ctx.Value(progressKey{}).(io.Writer); ok {
+		return w
+	}
+	return os.Stderr
+}
 
 // Out runs a command and returns trimmed stdout. stderr (or stdout fallback)
 // is folded into the error.
@@ -36,6 +64,9 @@ func OutContext(ctx context.Context, name string, args ...string) (string, error
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		out := strings.TrimSpace(so.String())
 		detail := strings.TrimSpace(se.String())
 		if detail == "" {

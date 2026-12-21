@@ -19,6 +19,7 @@ import (
 	"github.com/sagawrr/slimulator/internal/android"
 	"github.com/sagawrr/slimulator/internal/apksim"
 	"github.com/sagawrr/slimulator/internal/ios"
+	"github.com/sagawrr/slimulator/internal/sh"
 )
 
 const usage = `slimulator — slim Android + iOS simulators
@@ -65,6 +66,7 @@ var (
 	errNoArgs = errors.New("missing command")
 
 	knownFlags = map[string]bool{
+		"--recreate": true,
 		"--headless": true,
 		"--cold":     true,
 		"--low-cpu":  true,
@@ -97,7 +99,8 @@ var (
 			"--timeout": true,
 		},
 		"setup": {
-			"--api": true,
+			"--recreate": true,
+			"--api":      true,
 		},
 		"down":     {},
 		"restore":  {},
@@ -137,6 +140,7 @@ type parsedArgs struct {
 	window   bool
 	agents   []string
 	names    []string
+	recreate bool
 	headless bool
 	cold     bool
 	lowCPU   bool
@@ -170,63 +174,62 @@ func splitList(raw string) []string {
 	return out
 }
 
+// Split global flags once so validation failures retain the command and
+// output mode. Never consume anything after apksim or the -- terminator.
+func splitGlobals(args []string) (parsedArgs, []string) {
+	p := parsedArgs{jsonOut: os.Getenv("SLIMULATOR_OUTPUT") == "json"}
+	var rest []string
+	found := false
+	for i, a := range args {
+		switch a {
+		case "--json":
+			p.jsonOut = true
+		case "--quiet", "-q":
+			p.quiet = true
+		case "--no-color":
+		default:
+			if !found {
+				found = true
+				p.cmd = a
+				if a == "apksim" {
+					return parsedArgs{cmd: a}, args[i+1:]
+				}
+			} else if a == "--" {
+				return p, append(rest, args[i:]...)
+			} else {
+				rest = append(rest, a)
+			}
+		}
+	}
+	return p, rest
+}
+
 func parseArgs(args []string) (parsedArgs, error) {
-	if len(args) == 0 {
-		return parsedArgs{}, errNoArgs
+	g, rest := splitGlobals(args)
+	cmd := g.cmd
+	if cmd == "" {
+		return g, errNoArgs
 	}
-	// Global flags (--json, -q/--quiet, --no-color) may appear before or after
-	// the command, up to "--". apksim is a raw passthrough and keeps its args.
-	var g parsedArgs
-	if args[0] != "apksim" {
-		filtered := make([]string, 0, len(args))
-		for i, a := range args {
-			if a == "--" {
-				filtered = append(filtered, args[i:]...)
-				break
-			}
-			switch a {
-			case "--json":
-				g.jsonOut = true
-				continue
-			case "--quiet", "-q":
-				g.quiet = true
-				continue
-			case "--no-color":
-				continue
-			}
-			filtered = append(filtered, a)
-		}
-		args = filtered
-		if len(args) == 0 {
-			return parsedArgs{}, errNoArgs
-		}
-	}
-	if os.Getenv("SLIMULATOR_OUTPUT") == "json" {
-		g.jsonOut = true
-	}
-	cmd, rest := args[0], args[1:]
 	if cmd == "-h" || cmd == "--help" || cmd == "help" {
 		p := g
 		p.help = true
-		if cmd == "help" && len(rest) > 0 {
+		if len(rest) > 0 {
 			p.helpCmd = rest[0]
 		}
 		return p, nil
 	}
-	if cmd == "--version" || cmd == "-V" || cmd == "version" {
-		p := g
-		p.cmd = "version"
-		return p, nil
+	if cmd == "--version" || cmd == "-V" {
+		cmd, g.cmd = "version", "version"
 	}
 	if cmd == "apksim" {
 		return parsedArgs{cmd: "apksim", names: rest}, nil
 	}
 	allowed, ok := allowedFlags[cmd]
 	if !ok {
-		return parsedArgs{}, unknownCommandError{cmd: cmd, suggestion: suggest(cmd, commandNames())}
+		return g, unknownCommandError{cmd: cmd, suggestion: suggest(cmd, commandNames())}
 	}
 
-	p := parsedArgs{cmd: cmd, jsonOut: g.jsonOut, quiet: g.quiet}
+	p := g
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
 		if a == "--" {
@@ -245,18 +248,20 @@ func parseArgs(args []string) (parsedArgs, error) {
 
 		flag, val, hasEq := strings.Cut(a, "=")
 		if !knownFlags[flag] {
-			return parsedArgs{}, fmt.Errorf("unknown flag %q for %s (valid: %s)", flag, cmd, validFlags(cmd))
+			return g, fmt.Errorf("unknown flag %q for %s (valid: %s)", flag, cmd, validFlags(cmd))
 		}
 		if !allowed[flag] {
-			return parsedArgs{}, fmt.Errorf("flag %s is not valid for %s (valid: %s)", flag, cmd, validFlags(cmd))
+			return g, fmt.Errorf("flag %s is not valid for %s (valid: %s)", flag, cmd, validFlags(cmd))
 		}
 
 		switch flag {
-		case "--headless", "--cold", "--low-cpu", "-f", "--project", "--window":
+		case "--recreate", "--headless", "--cold", "--low-cpu", "-f", "--project", "--window":
 			if hasEq {
-				return parsedArgs{}, fmt.Errorf("flag %s does not take a value", flag)
+				return g, fmt.Errorf("flag %s does not take a value", flag)
 			}
 			switch flag {
+			case "--recreate":
+				p.recreate = true
 			case "--headless":
 				p.headless = true
 			case "--cold":
@@ -273,7 +278,7 @@ func parseArgs(args []string) (parsedArgs, error) {
 		case "--api", "--except", "--keep", "--timeout", "-n", "--agent":
 			if !hasEq {
 				if i+1 >= len(rest) || strings.HasPrefix(rest[i+1], "-") {
-					return parsedArgs{}, fmt.Errorf("%s needs a value", flag)
+					return g, fmt.Errorf("%s needs a value", flag)
 				}
 				i++
 				val = rest[i]
@@ -282,25 +287,28 @@ func parseArgs(args []string) (parsedArgs, error) {
 			case "--api":
 				val = strings.TrimSpace(val)
 				if val == "" {
-					return parsedArgs{}, fmt.Errorf("%s needs a value", flag)
+					return g, fmt.Errorf("%s needs a value", flag)
+				}
+				if strings.ContainsAny(val, "/\\;") || strings.ContainsAny(val, " \t\r\n") {
+					return g, fmt.Errorf("invalid --api %q (use a version like 37.2)", val)
 				}
 				p.api = val
 			case "--timeout":
 				d, err := time.ParseDuration(strings.TrimSpace(val))
 				if err != nil || d <= 0 {
-					return parsedArgs{}, fmt.Errorf("invalid --timeout %q (use a duration like 90s or 5m)", val)
+					return g, fmt.Errorf("invalid --timeout %q (use a duration like 90s or 5m)", val)
 				}
 				p.timeout = d
 			case "-n":
 				n, err := strconv.Atoi(strings.TrimSpace(val))
 				if err != nil || n <= 0 {
-					return parsedArgs{}, fmt.Errorf("invalid -n %q (want a positive number of lines)", val)
+					return g, fmt.Errorf("invalid -n %q (want a positive number of lines)", val)
 				}
 				p.logLines = n
 			default:
 				items := splitList(val)
 				if len(items) == 0 {
-					return parsedArgs{}, fmt.Errorf("%s needs a non-empty value", flag)
+					return g, fmt.Errorf("%s needs a non-empty value", flag)
 				}
 				if flag == "--except" {
 					p.except = append(p.except, items...)
@@ -314,16 +322,12 @@ func parseArgs(args []string) (parsedArgs, error) {
 	}
 
 	if p.headless && p.window {
-		return parsedArgs{}, fmt.Errorf("--headless and --window are mutually exclusive")
+		return g, fmt.Errorf("--headless and --window are mutually exclusive")
 	}
 	switch cmd {
-	case "doctor":
+	case "doctor", "init", "version", "profiles":
 		if len(p.names) > 0 {
-			return parsedArgs{}, fmt.Errorf("doctor does not accept arguments")
-		}
-	case "init":
-		if len(p.names) > 0 {
-			return parsedArgs{}, fmt.Errorf("init does not accept arguments")
+			return g, fmt.Errorf("%s does not accept arguments", cmd)
 		}
 	}
 	return p, nil
@@ -472,35 +476,15 @@ func optionalProfiles(names []string) ([]string, error) {
 	return expand(names)
 }
 
-func compactErrors(errs []error) []error {
-	var out []error
-	for _, err := range errs {
-		if err != nil {
-			out = append(out, err)
-		}
-	}
-	return out
-}
-
-func runConcurrent(profiles []string, fa func(android.Profile) error, fi func(ios.Profile) error) []error {
+func runConcurrent(profiles []string, fn func(int, string) error) []error {
 	errs := make([]error, len(profiles))
 	var wg sync.WaitGroup
-	for i, n := range profiles {
-		if ap, ok := android.Get(n); ok {
-			i, ap := i, ap
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				errs[i] = fa(ap)
-			}()
-		} else if ip, ok := ios.Get(n); ok {
-			i, ip := i, ip
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				errs[i] = fi(ip)
-			}()
-		}
+	for i, name := range profiles {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = fn(i, name)
+		}()
 	}
 	wg.Wait()
 	return errs
@@ -529,14 +513,8 @@ func fetchStates(ctx context.Context, profiles []string) (serials map[string]str
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	p, err := parseArgs(args)
 	if err != nil {
-		if jsonRequested(args) {
-			cmd := ""
-			if len(args) > 0 {
-				cmd = args[0]
-			}
-			ae := apiError{Code: "usage_error", Message: err.Error(), Hint: "run: slimulator help", ExitCode: exitUsage}
-			emitJSON(stdout, cmd, nil, &ae)
-			return exitUsage
+		if p.jsonOut {
+			return finish(p, nil, []error{asUsage(err)}, stdout, stderr)
 		}
 		if errors.Is(err, errNoArgs) {
 			printUsage(stderr)
@@ -552,20 +530,26 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	if p.help {
-		if p.helpCmd != "" {
-			if !printCommandHelp(stdout, p.helpCmd) {
-				fmt.Fprintf(stderr, "error: unknown command %q (have: %s)\n", p.helpCmd, strings.Join(commandNames(), ", "))
-				return exitUsage
-			}
-			return exitOK
+		var help strings.Builder
+		dest := stdout
+		if p.jsonOut {
+			dest = &help
 		}
-		printUsage(stdout)
+		if p.helpCmd == "" {
+			printUsage(dest)
+		} else if !printCommandHelp(dest, p.helpCmd) {
+			p.cmd = "help"
+			return finish(p, nil, []error{usagef("unknown command %q (have: %s)", p.helpCmd, strings.Join(commandNames(), ", "))}, stdout, stderr)
+		}
+		if p.jsonOut {
+			return emitJSON(stdout, stderr, "help", map[string]string{"topic": p.helpCmd, "help": help.String()}, nil)
+		}
 		return exitOK
 	}
 	if p.cmd == "version" {
 		v := versionInfo()
 		if p.jsonOut {
-			emitJSON(stdout, "version", v, nil)
+			return emitJSON(stdout, stderr, "version", v, nil)
 		} else if !p.quiet {
 			fmt.Fprintln(stdout, formatVersion(v))
 		}
@@ -573,21 +557,30 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if p.cmd == "profiles" {
 		if p.jsonOut {
-			emitJSON(stdout, "profiles", map[string]any{"profiles": profileInfos()}, nil)
+			return emitJSON(stdout, stderr, "profiles", map[string]any{"profiles": profileInfos()}, nil)
 		} else if !p.quiet {
 			fmt.Fprint(stdout, formatProfiles())
 		}
 		return exitOK
 	}
-	if p.timeout == 0 {
-		if d, e := time.ParseDuration(strings.TrimSpace(os.Getenv("SLIMULATOR_TIMEOUT"))); e == nil && d > 0 {
+	if p.cmd != "skill" && p.cmd != "init" && (p.cmd != "logs" || p.follow) {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+	}
+	if p.cmd == "up" || p.cmd == "bake" {
+		if raw := strings.TrimSpace(os.Getenv("SLIMULATOR_TIMEOUT")); raw != "" && p.timeout == 0 {
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				return finish(p, nil, []error{usagef("invalid SLIMULATOR_TIMEOUT %q (use a duration like 90s or 5m)", raw)}, stdout, stderr)
+			}
 			p.timeout = d
 		}
-	}
-	if p.timeout > 0 && (p.cmd == "up" || p.cmd == "bake") {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, p.timeout)
-		defer cancel()
+		if p.timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, p.timeout)
+			defer cancel()
+		}
 	}
 	if p.cmd == "apksim" {
 		if err := apksim.Run(ctx, p.names); err != nil {
@@ -607,56 +600,30 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 
-	var data any
-	var errs []error
-	if p.jsonOut || p.quiet {
-		dst := stderr
-		if p.quiet && !p.jsonOut {
-			dst = io.Discard
-		}
-		// Progress from the package functions goes to os.Stdout; text output
-		// written through the stdout writer is redirected too, except `logs
-		// --json` which streams NDJSON to stdout by design.
-		dispOut := dst
-		if p.cmd == "logs" && p.jsonOut {
-			dispOut = stdout
-		}
-		captureStdout(dst, func() { data, errs = dispatch(ctx, p, dispOut, stderr) })
-	} else {
-		data, errs = dispatch(ctx, p, stdout, stderr)
+	progress := stderr
+	if p.quiet {
+		progress = io.Discard
 	}
-	if p.quiet && !p.jsonOut && p.cmd == "up" && len(compactErrors(errs)) == 0 {
-		for _, d := range upDevices(ctx, p.names) {
-			fmt.Fprintln(stdout, d)
-		}
+	ctx = sh.WithProgress(ctx, progress)
+	result := stdout
+	if p.jsonOut && p.cmd != "logs" {
+		result = io.Discard
+	}
+	data, errs := dispatch(ctx, p, result, stderr)
+	if p.cmd == "logs" && p.follow && data != nil {
+		// Once follow mode has started, stdout belongs to the stream.
+		p.jsonOut = false
 	}
 	return finish(p, data, errs, stdout, stderr)
 }
 
-func jsonRequested(args []string) bool {
-	if os.Getenv("SLIMULATOR_OUTPUT") == "json" {
-		return true
-	}
-	for _, a := range args {
-		if a == "--" {
-			return false
-		}
-		if a == "--json" {
-			return true
-		}
-	}
-	return false
-}
-
 func finish(p parsedArgs, data any, errs []error, stdout, stderr io.Writer) int {
 	if p.jsonOut {
-		if len(compactErrors(errs)) == 0 && !anyCanceled(errs) {
-			emitJSON(stdout, p.cmd, data, nil)
-			return exitOK
+		if !hasErrors(errs) {
+			return emitJSON(stdout, stderr, p.cmd, data, nil)
 		}
 		ae := classifyErrors(errs)
-		emitJSON(stdout, p.cmd, data, &ae)
-		return ae.ExitCode
+		return emitJSON(stdout, stderr, p.cmd, data, &ae)
 	}
 	printed, canceled, code := 0, false, exitOK
 	for _, e := range errs {
@@ -686,9 +653,9 @@ func finish(p parsedArgs, data any, errs []error, stdout, stderr io.Writer) int 
 	return exitOK
 }
 
-func anyCanceled(errs []error) bool {
+func hasErrors(errs []error) bool {
 	for _, e := range errs {
-		if errors.Is(e, context.Canceled) {
+		if e != nil {
 			return true
 		}
 	}
@@ -703,37 +670,28 @@ func asUsage(err error) error {
 	return usageError{err.Error()}
 }
 
-// upDevices returns the device ids (adb serial or iOS UDID) for the given
-// profile names, in order, for `up -q`.
-func upDevices(ctx context.Context, names []string) []string {
-	profiles, err := expand(names)
-	if err != nil {
+// Prefer the IDs returned by up and setup. For other commands and failed
+// operations, preserve any discoverable IDs in the JSON results.
+func resultsData(ctx context.Context, p parsedArgs, names []string, errs []error, devices []string) any {
+	if !p.jsonOut {
 		return nil
 	}
-	var iosList *ios.DeviceList
-	if hasIOS(profiles) {
-		iosList, _ = ios.ListDevices(ctx)
+	lookup := devices == nil || hasErrors(errs)
+	if devices == nil {
+		devices = make([]string, len(names))
 	}
-	var out []string
-	for _, n := range profiles {
-		if ap, ok := android.Get(n); ok {
-			if s := android.Serial(ap); s != "" {
-				out = append(out, s)
+	if lookup && ctx.Err() == nil {
+		serials, _, list, _ := fetchStates(ctx, names)
+		for i, n := range names {
+			if devices[i] != "" {
+				continue
 			}
-		} else if ip, ok := ios.Get(n); ok && iosList != nil {
-			if u, ok := iosList.UDIDFor(ip); ok {
-				out = append(out, u)
+			if ap, ok := android.Get(n); ok {
+				devices[i] = serials[ap.AVD]
+			} else if ip, ok := ios.Get(n); ok {
+				devices[i], _ = list.UDIDFor(ip)
 			}
 		}
-	}
-	return out
-}
-
-// resultsData builds the --json payload for mutating commands.
-func resultsData(ctx context.Context, names []string, errs []error) any {
-	var iosList *ios.DeviceList
-	if hasIOS(names) {
-		iosList, _ = ios.ListDevices(ctx)
 	}
 	results := make([]map[string]any, len(names))
 	for i, n := range names {
@@ -741,14 +699,8 @@ func resultsData(ctx context.Context, names []string, errs []error) any {
 		if errs[i] != nil {
 			r["error"] = errs[i].Error()
 		}
-		if ap, ok := android.Get(n); ok {
-			if s := android.Serial(ap); s != "" {
-				r["device"] = s
-			}
-		} else if ip, ok := ios.Get(n); ok && iosList != nil {
-			if u, ok := iosList.UDIDFor(ip); ok {
-				r["device"] = u
-			}
+		if devices[i] != "" {
+			r["device"] = devices[i]
 		}
 		results[i] = r
 	}
@@ -767,8 +719,9 @@ func statusCmd(ctx context.Context, profiles []string, stdout io.Writer) (any, [
 	states := make([]any, 0, len(profiles))
 	for _, n := range profiles {
 		if ap, ok := android.Get(n); ok {
-			states = append(states, android.Describe(ap, serials, adbErr))
-			fmt.Fprintf(stdout, "%-15s %s\n", ap.Name, android.StatusWith(ap, serials, adbErr))
+			st := android.Describe(ap, serials, adbErr)
+			states = append(states, st)
+			fmt.Fprintf(stdout, "%-15s %s\n", ap.Name, st.Text())
 		} else if ip, ok := ios.Get(n); ok {
 			st := ios.Describe(ip, iosList, iosErr)
 			states = append(states, st)
@@ -825,10 +778,10 @@ func measureCmd(ctx context.Context, profiles []string, stdout io.Writer) (any, 
 				defer wg.Done()
 				mem, cpu, guest := android.MeasureWith(ctx, ap, s)
 				lines[i] = formatMeasure(ap.Name, mem, cpu, guest)
-				rows[i] = measureRow(ap.Name, "android", mem != "" || guest != "", mem, cpu, guest)
+				rows[i] = measureRow(ap.Name, "android", true, mem, cpu, guest)
 			}()
 		} else if ip, ok := ios.Get(n); ok {
-			if iosErr != nil || iosList == nil {
+			if !ios.Describe(ip, iosList, iosErr).Running {
 				rows[i] = measureRow(ip.Name, "ios", false, "", "", "")
 				continue
 			}
@@ -838,7 +791,7 @@ func measureCmd(ctx context.Context, profiles []string, stdout io.Writer) (any, 
 				defer wg.Done()
 				mem, cpu, guest := ios.MeasureWith(ctx, ip, iosList)
 				lines[i] = formatMeasure(ip.Name, mem, cpu, guest)
-				rows[i] = measureRow(ip.Name, "ios", mem != "" || guest != "", mem, cpu, guest)
+				rows[i] = measureRow(ip.Name, "ios", true, mem, cpu, guest)
 			}()
 		}
 	}
@@ -893,19 +846,6 @@ func dispatch(ctx context.Context, p parsedArgs, stdout, stderr io.Writer) (any,
 			}
 		}
 	}
-	ao := android.Options{
-		Headless: p.headless,
-		Cold:     p.cold,
-		LowCPU:   p.lowCPU,
-		API:      p.api,
-		Keep:     p.keep,
-	}
-	ioOpts := ios.Options{
-		Headless: p.headless,
-		Except:   p.except,
-		Keep:     p.keep,
-	}
-
 	switch p.cmd {
 	case "logs":
 		return runLogs(ctx, p, stdout)
@@ -913,85 +853,8 @@ func dispatch(ctx context.Context, p parsedArgs, stdout, stderr io.Writer) (any,
 		return runSkill(ctx, p, stdout, true)
 	case "skill":
 		return runSkill(ctx, p, stdout, false)
-	case "up":
-		profiles, err := requireProfiles(p.cmd, p.names)
-		if err != nil {
-			return nil, []error{asUsage(err)}
-		}
-		if hasIOS(profiles) {
-			if err := ios.ValidateOptions(ioOpts.Except, ioOpts.Keep); err != nil {
-				return nil, []error{usageError{err.Error()}}
-			}
-			if err := ios.ValidateKeep(ioOpts.Keep); err != nil {
-				return nil, []error{usageError{err.Error()}}
-			}
-		}
-		errs := runConcurrent(profiles,
-			func(ap android.Profile) error { return android.Up(ctx, ap, ao) },
-			func(ip ios.Profile) error { return ios.Up(ctx, ip, ioOpts) },
-		)
-		return resultsData(ctx, profiles, errs), errs
-	case "bake":
-		targets, skippedIOS, err := bakeTargets(p.names)
-		if err != nil {
-			return nil, []error{asUsage(err)}
-		}
-		if skippedIOS && !p.quiet && !p.jsonOut {
-			fmt.Fprintln(stdout, "note: skipping iOS profiles (no bake needed)")
-		}
-		names := make([]string, len(targets))
-		errs := make([]error, len(targets))
-		for i, ap := range targets {
-			names[i] = ap.Name
-			errs[i] = android.Bake(ctx, ap, ao)
-		}
-		return resultsData(ctx, names, errs), errs
-	case "down":
-		profiles, err := requireProfiles(p.cmd, p.names)
-		if err != nil {
-			return nil, []error{asUsage(err)}
-		}
-		errs := runConcurrent(profiles,
-			func(ap android.Profile) error { return android.Down(ctx, ap) },
-			func(ip ios.Profile) error { return ios.Down(ctx, ip) },
-		)
-		return resultsData(ctx, profiles, errs), errs
-	case "setup":
-		profiles, err := requireProfiles(p.cmd, p.names)
-		if err != nil {
-			return nil, []error{asUsage(err)}
-		}
-		errSlice := make([]error, len(profiles))
-		var androidIdx []int
-		var wg sync.WaitGroup
-		for i, n := range profiles {
-			if _, ok := android.Get(n); ok {
-				androidIdx = append(androidIdx, i)
-			} else if ip, ok := ios.Get(n); ok {
-				i, ip := i, ip
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					errSlice[i] = ios.Setup(ctx, ip)
-				}()
-			}
-		}
-		for _, i := range androidIdx {
-			ap, _ := android.Get(profiles[i])
-			errSlice[i] = android.Setup(ctx, ap, ao)
-		}
-		wg.Wait()
-		return resultsData(ctx, profiles, errSlice), errSlice
-	case "restore":
-		profiles, err := requireProfiles(p.cmd, p.names)
-		if err != nil {
-			return nil, []error{asUsage(err)}
-		}
-		errs := runConcurrent(profiles,
-			func(ap android.Profile) error { return android.Restore(ctx, ap) },
-			func(ip ios.Profile) error { return ios.Restore(ctx, ip) },
-		)
-		return resultsData(ctx, profiles, errs), errs
+	case "up", "bake", "setup", "down", "restore":
+		return mutate(ctx, p, stdout, stderr)
 	case "measure":
 		profiles, err := optionalProfiles(p.names)
 		if err != nil {
@@ -1010,9 +873,130 @@ func dispatch(ctx context.Context, p parsedArgs, stdout, stderr io.Writer) (any,
 	return nil, []error{usagef("unknown command %q", p.cmd)}
 }
 
+// Resolve and validate the whole batch before locking or touching a device.
+func mutate(ctx context.Context, p parsedArgs, stdout, stderr io.Writer) (any, []error) {
+	ao := android.Options{
+		Recreate: p.recreate,
+		Headless: p.headless,
+		Cold:     p.cold,
+		LowCPU:   p.lowCPU,
+		API:      p.api,
+		Keep:     p.keep,
+	}
+	ioOpts := ios.Options{
+		Headless: p.headless,
+		Except:   p.except,
+		Keep:     p.keep,
+	}
+
+	var profiles []string
+	var targets []android.Profile
+	var err error
+	if p.cmd == "bake" {
+		var skippedIOS bool
+		targets, skippedIOS, err = bakeTargets(p.names)
+		if skippedIOS && !p.quiet && !p.jsonOut {
+			fmt.Fprintln(stderr, "note: skipping iOS profiles (no bake needed)")
+		}
+		for _, ap := range targets {
+			profiles = append(profiles, ap.Name)
+		}
+	} else {
+		profiles, err = requireProfiles(p.cmd, p.names)
+	}
+	if err != nil {
+		return nil, []error{asUsage(err)}
+	}
+	if p.recreate && hasIOS(profiles) {
+		return nil, []error{usagef("--recreate requires Android profiles only")}
+	}
+	if p.cmd == "up" && hasIOS(profiles) {
+		if hasAndroid(profiles) && len(p.keep) > 0 {
+			ioOpts.Keep = nil
+			for _, item := range p.keep {
+				if !android.ManagedPackage(item) {
+					ioOpts.Keep = append(ioOpts.Keep, item)
+				}
+			}
+		}
+		if err := ios.ValidateOptions(ioOpts.Except, ioOpts.Keep); err != nil {
+			return nil, []error{asUsage(err)}
+		}
+		if err := ios.ValidateKeep(ioOpts.Keep); err != nil {
+			return nil, []error{asUsage(err)}
+		}
+	}
+	unlock, err := lockProfiles(profiles)
+	if err != nil {
+		return nil, []error{err}
+	}
+	defer unlock()
+
+	switch p.cmd {
+	case "up":
+		devices := make([]string, len(profiles))
+		errs := runConcurrent(profiles, func(i int, n string) error {
+			var err error
+			if ap, ok := android.Get(n); ok {
+				devices[i], err = android.Up(ctx, ap, ao)
+			} else {
+				ip, _ := ios.Get(n)
+				devices[i], err = ios.Up(ctx, ip, ioOpts)
+			}
+			return err
+		})
+		if !p.jsonOut && !hasErrors(errs) {
+			for _, id := range devices {
+				fmt.Fprintln(stdout, id)
+			}
+		}
+		return resultsData(ctx, p, profiles, errs, devices), errs
+	case "bake":
+		errs := make([]error, len(targets))
+		for i, ap := range targets {
+			errs[i] = android.Bake(ctx, ap, ao)
+		}
+		return resultsData(ctx, p, profiles, errs, nil), errs
+	case "down", "restore":
+		fa, fi := android.Down, ios.Down
+		if p.cmd == "restore" {
+			fa, fi = android.Restore, ios.Restore
+		}
+		errs := runConcurrent(profiles, func(_ int, n string) error {
+			if ap, ok := android.Get(n); ok {
+				return fa(ctx, ap)
+			}
+			ip, _ := ios.Get(n)
+			return fi(ctx, ip)
+		})
+		return resultsData(ctx, p, profiles, errs, nil), errs
+	case "setup":
+		devices := make([]string, len(profiles))
+		errSlice := make([]error, len(profiles))
+		var androidIdx []int
+		var wg sync.WaitGroup
+		for i, n := range profiles {
+			if _, ok := android.Get(n); ok {
+				androidIdx = append(androidIdx, i)
+			} else if ip, ok := ios.Get(n); ok {
+				i, ip := i, ip
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					devices[i], errSlice[i] = ios.Setup(ctx, ip)
+				}()
+			}
+		}
+		for _, i := range androidIdx {
+			ap, _ := android.Get(profiles[i])
+			errSlice[i] = android.Setup(ctx, ap, ao)
+		}
+		wg.Wait()
+		return resultsData(ctx, p, profiles, errSlice, devices), errSlice
+	}
+	return nil, []error{usagef("unknown command %q", p.cmd)}
+}
+
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
-	stop()
-	os.Exit(code)
+	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr))
 }

@@ -50,6 +50,26 @@ func ValidateOptions(except, keep []string) error {
 	return nil
 }
 
+// LabelCount counts unique managed labels without formatting or sorting
+// hundreds of full launchd names for the profiles command.
+func LabelCount() int {
+	seen := make(map[string]struct{}, labelCapacity())
+	for _, labels := range categories {
+		for _, label := range labels {
+			seen[label] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+func labelCapacity() int {
+	n := 0
+	for _, labels := range categories {
+		n += len(labels)
+	}
+	return n
+}
+
 // AllLabels returns the sorted union of all managed launchd labels.
 func AllLabels() []string {
 	return Labels(nil, nil)
@@ -76,8 +96,9 @@ func Labels(except, keep []string) []string {
 			skipLabel["com.apple."+norm] = true
 		}
 	}
-	seen := map[string]bool{}
-	var out []string
+	n := labelCapacity()
+	seen := make(map[string]bool, n)
+	out := make([]string, 0, n)
 	for cat, ls := range categories {
 		if skipCat[cat] {
 			continue

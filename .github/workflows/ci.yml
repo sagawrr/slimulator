@@ -22,6 +22,10 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
       - name: Build
-        run: go build -o bin/slimulator ./cmd/slimulator
+        run: |
+          make build tiny
+          bin/slimulator version --json
+          bin/slimulator-tiny profiles --json
+          wc -c bin/slimulator bin/slimulator-tiny

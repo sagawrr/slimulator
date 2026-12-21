@@ -13,7 +13,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,32 +70,25 @@ type deviceInfo struct {
 	DeviceTypeIdentifier string `json:"deviceTypeIdentifier"`
 }
 
-type matchedDevice struct {
-	device    deviceInfo
-	runtimeID string
-}
-
 // DeviceList holds the parsed result of `xcrun simctl list devices -j`.
 type DeviceList struct {
 	devices map[string][]deviceInfo
 }
 
-var (
-	devDirOnce         sync.Once
-	summaryFootprintRe = regexp.MustCompile(`Summary Footprint:\s*(\d+)\s*B`)
-	physFootprintRe    = regexp.MustCompile(`phys_footprint:\s*(\d+)\s*B`)
-)
+var devDirOnce sync.Once
 
 // ensureDevDir points DEVELOPER_DIR at Xcode.app when xcode-select still
 // targets Command Line Tools (where simctl does not exist). Runs lazily on
 // first xcrun invocation.
-func ensureDevDir() {
+func ensureDevDir(ctx context.Context) {
 	devDirOnce.Do(func() {
 		const xcode = "/Applications/Xcode.app/Contents/Developer"
 		if os.Getenv("DEVELOPER_DIR") != "" {
 			return
 		}
-		if _, err := sh.OutTimeout(5*time.Second, "xcrun", "--find", "simctl"); err == nil {
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := sh.OutContext(probe, "xcrun", "--find", "simctl"); err == nil || ctx.Err() != nil {
 			return
 		}
 		if _, err := os.Stat(xcode); err == nil {
@@ -109,7 +101,7 @@ func xcrun(ctx context.Context, timeout time.Duration, args ...string) (string, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ensureDevDir()
+	ensureDevDir(ctx)
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -119,7 +111,7 @@ func xcrun(ctx context.Context, timeout time.Duration, args ...string) (string, 
 }
 
 func Doctor() []string {
-	ensureDevDir()
+	ensureDevDir(context.Background())
 	if _, err := sh.OutTimeout(5*time.Second, "xcrun", "--find", "simctl"); err != nil {
 		return []string{"ios: simctl not found — install Xcode (and an iOS runtime)"}
 	}
@@ -225,6 +217,9 @@ func ListDevices(ctx context.Context) (*DeviceList, error) {
 	if err := json.Unmarshal([]byte(out), &r); err != nil {
 		return nil, fmt.Errorf("parse simctl devices: %w", err)
 	}
+	if r.Devices == nil {
+		return nil, fmt.Errorf("parse simctl devices: missing device map")
+	}
 	return &DeviceList{devices: r.Devices}, nil
 }
 
@@ -283,18 +278,6 @@ func (l *DeviceList) find(name string) (deviceInfo, string, bool) {
 	return fallback, fallbackRT, found
 }
 
-func (l *DeviceList) findAll(name string) []matchedDevice {
-	var matches []matchedDevice
-	for _, rtID := range l.sortedRuntimes() {
-		for _, d := range l.devices[rtID] {
-			if d.Name == name {
-				matches = append(matches, matchedDevice{device: d, runtimeID: rtID})
-			}
-		}
-	}
-	return matches
-}
-
 func (l *DeviceList) findByUDID(udid string) (deviceInfo, bool) {
 	for _, rtID := range l.sortedRuntimes() {
 		for _, d := range l.devices[rtID] {
@@ -306,19 +289,15 @@ func (l *DeviceList) findByUDID(udid string) (deviceInfo, bool) {
 	return deviceInfo{}, false
 }
 
-// Setup creates the profile's device on the newest runtime, replacing any stale
-// or duplicate devices with the same name.
-func Setup(ctx context.Context, p Profile) error {
-	_, _, err := setup(ctx, p)
-	return err
+// Setup creates or reuses a device. A shared name never authorizes deletion.
+func Setup(ctx context.Context, p Profile) (string, error) {
+	d, _, err := setup(ctx, p)
+	return d.UDID, err
 }
 
 func setup(ctx context.Context, p Profile) (deviceInfo, runtimeInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if pr := Doctor(); len(pr) > 0 {
-		return deviceInfo{}, runtimeInfo{}, fmt.Errorf("%s", pr[0])
 	}
 	rt, err := newestRuntime(ctx)
 	if err != nil {
@@ -333,31 +312,27 @@ func setup(ctx context.Context, p Profile) (deviceInfo, runtimeInfo, error) {
 		return deviceInfo{}, rt, err
 	}
 
-	var reusable *deviceInfo
-	for _, m := range list.findAll(p.Device) {
-		typeMatches := m.device.DeviceTypeIdentifier == "" || m.device.DeviceTypeIdentifier == typeID
-		if reusable == nil && m.device.IsAvailable && m.runtimeID == rt.Identifier && typeMatches {
-			d := m.device
-			reusable = &d
+	var conflict error
+	for _, d := range list.devices[rt.Identifier] {
+		if d.Name != p.Device {
 			continue
 		}
-		if m.device.State != "Shutdown" {
-			if err := shutdownAndWait(ctx, m.device.UDID, m.device.State); err != nil {
-				return deviceInfo{}, rt, fmt.Errorf("shutdown stale device %s: %w", m.device.UDID, err)
-			}
+		if d.UDID != "" && d.IsAvailable && (d.DeviceTypeIdentifier == "" || d.DeviceTypeIdentifier == typeID) {
+			return d, rt, nil
 		}
-		if _, err := xcrun(ctx, 30*time.Second, "simctl", "delete", m.device.UDID); err != nil {
-			return deviceInfo{}, rt, fmt.Errorf("delete stale device %s: %w", m.device.UDID, err)
-		}
+		conflict = fmt.Errorf("%s: conflicting simulator %s on %s; inspect with xcrun simctl list devices", p.Name, d.UDID, rt.Name)
 	}
-	if reusable != nil {
-		return *reusable, rt, nil
+	if conflict != nil {
+		return deviceInfo{}, rt, conflict
 	}
 
-	fmt.Printf("%s: creating %s (%s, %s)\n", p.Name, p.Device, name, rt.Name)
+	fmt.Fprintf(sh.Progress(ctx), "%s: creating %s (%s, %s)\n", p.Name, p.Device, name, rt.Name)
 	udid, err := xcrun(ctx, 30*time.Second, "simctl", "create", p.Device, typeID, rt.Identifier)
 	if err != nil {
 		return deviceInfo{}, rt, err
+	}
+	if udid == "" {
+		return deviceInfo{}, rt, fmt.Errorf("%s: simctl create returned no device ID", p.Name)
 	}
 	return deviceInfo{
 		UDID:                 udid,
@@ -473,9 +448,15 @@ func parsePlistDict(data []byte) (map[string]bool, error) {
 // path: keys in managed are set to true if in desired and deleted otherwise;
 // unmanaged keys are preserved verbatim. Writes atomically via temp file rename.
 func writeDisableStore(path string, desired, managed []string) error {
+	dir := filepath.Dir(path)
+	if info, err := os.Lstat(dir); err == nil && !info.IsDir() {
+		return fmt.Errorf("refusing disable store through a symlink or non-directory %s", dir)
+	}
 	state, err := readDisableStore(path)
+	changed := false
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			changed = true
 			state = map[string]bool{}
 		} else {
 			return err
@@ -487,14 +468,19 @@ func writeDisableStore(path string, desired, managed []string) error {
 		want[k] = true
 	}
 	for _, k := range managed {
-		if want[k] {
-			state[k] = true
-		} else {
+		if _, exists := state[k]; exists && !want[k] {
 			delete(state, k)
+			changed = true
 		}
 	}
 	for _, k := range desired {
-		state[k] = true
+		if !state[k] {
+			state[k] = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
 	}
 
 	keys := make([]string, 0, len(state))
@@ -522,7 +508,6 @@ func writeDisableStore(path string, desired, managed []string) error {
 	}
 	buf.WriteString("</dict>\n</plist>\n")
 
-	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -682,6 +667,9 @@ func shutdownAndWait(ctx context.Context, udid, currentState string) error {
 // ValidateKeep validates that every label in keep is a known managed launchd
 // label (with or without the "com.apple." prefix, whitespace-trimmed).
 func ValidateKeep(keep []string) error {
+	if len(keep) == 0 {
+		return nil
+	}
 	known := make(map[string]bool)
 	for _, l := range AllLabels() {
 		known[l] = true
@@ -728,11 +716,13 @@ func reusableDevice(list *DeviceList, p Profile) (deviceInfo, string, bool) {
 // Xcode installs). Caveat: when the GUI is already running, `open` cannot
 // switch the shown device; we still call it so a stopped app launches and
 // shows the booted device.
-func openSimulator(udid string) {
-	if _, err := sh.OutTimeout(10*time.Second, "open", "-b", "com.apple.dt.Devices"); err == nil {
+func openSimulator(ctx context.Context, udid string) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := sh.OutContext(ctx, "open", "-b", "com.apple.dt.Devices"); err == nil {
 		return
 	}
-	_, _ = sh.OutTimeout(10*time.Second, "open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", udid)
+	_, _ = sh.OutContext(ctx, "open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", udid)
 }
 
 // Up boots the profile with daemons disabled.
@@ -745,80 +735,85 @@ func openSimulator(udid string) {
 // suppressed via simctl. We deliberately do not touch (or quit/close windows
 // of) the user's GUI app to work around it. Agents that must guarantee zero
 // UI should not run Device Hub / Simulator.app alongside headless boots.
-func Up(ctx context.Context, p Profile, o Options) error {
+func Up(ctx context.Context, p Profile, o Options) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ValidateOptions(o.Except, o.Keep); err != nil {
-		return err
+		return "", err
 	}
 	if err := ValidateKeep(o.Keep); err != nil {
-		return err
+		return "", err
 	}
 	list, err := ListDevices(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	d, version, ok := reusableDevice(list, p)
 	if !ok {
 		var rt runtimeInfo
 		d, rt, err = setup(ctx, p)
 		if err != nil {
-			return err
+			return "", err
 		}
 		version = rt.Version
 	}
-	labels := Labels(o.Except, o.Keep)
+	if d.UDID == "" {
+		return "", fmt.Errorf("%s: missing simulator ID", p.Name)
+	}
 	allLabels := AllLabels()
+	labels := allLabels
+	if len(o.Except) > 0 || len(o.Keep) > 0 {
+		labels = Labels(o.Except, o.Keep)
+	}
 	pers := persistent(version)
 
 	if d.State == "Booted" && pers {
 		if storeMatches(storePath(d.UDID), labels, allLabels) {
-			fmt.Printf("%s: already booted — %d daemons disabled, udid %s\n", p.Name, len(labels), d.UDID)
+			fmt.Fprintf(sh.Progress(ctx), "%s: already booted — %d daemons disabled, udid %s\n", p.Name, len(labels), d.UDID)
 			if !o.Headless {
-				openSimulator(d.UDID)
+				openSimulator(ctx, d.UDID)
 			}
-			return nil
+			return d.UDID, ctx.Err()
 		}
-		fmt.Printf("%s: restarting once to apply the slim profile\n", p.Name)
+		fmt.Fprintf(sh.Progress(ctx), "%s: restarting once to apply the slim profile\n", p.Name)
 		if err := shutdownAndWait(ctx, d.UDID, d.State); err != nil {
-			return err
+			return "", err
 		}
 	} else if d.State == "Booted" && !pers {
-		fmt.Printf("%s: iOS %s predates persistent overrides, using live bootout (best effort)\n", p.Name, version)
+		fmt.Fprintf(sh.Progress(ctx), "%s: iOS %s predates persistent overrides, using live bootout (best effort)\n", p.Name, version)
 		liveDisable(ctx, d.UDID, labels)
 		if !o.Headless {
-			openSimulator(d.UDID)
+			openSimulator(ctx, d.UDID)
 		}
-		fmt.Printf("%s: ready — %d daemons disabled, udid %s\n", p.Name, len(labels), d.UDID)
-		return nil
+		fmt.Fprintf(sh.Progress(ctx), "%s: ready — %d daemons disabled, udid %s\n", p.Name, len(labels), d.UDID)
+		return d.UDID, ctx.Err()
 	} else if d.State != "Shutdown" {
 		if err := shutdownAndWait(ctx, d.UDID, d.State); err != nil {
-			return err
+			return "", err
 		}
 	}
 
 	if pers {
 		if err := writeDisableStore(storePath(d.UDID), labels, allLabels); err != nil {
-			return fmt.Errorf("write disable store: %w", err)
+			return "", fmt.Errorf("write disable store: %w", err)
 		}
 	}
-	fmt.Printf("%s: booting %s (iOS %s)\n", p.Name, p.Device, version)
-	if _, err := xcrun(ctx, 30*time.Second, "simctl", "boot", d.UDID); err != nil && !strings.Contains(err.Error(), "current state: Booted") {
-		return err
-	}
+	fmt.Fprintf(sh.Progress(ctx), "%s: booting %s (iOS %s)\n", p.Name, p.Device, version)
+	// bootstatus -b starts a shutdown device and waits for readiness in
+	// one invocation, including the case where a boot is already underway.
 	if _, err := xcrun(ctx, 3*time.Minute, "simctl", "bootstatus", d.UDID, "-b"); err != nil {
-		return err
+		return "", err
 	}
 	if !pers {
-		fmt.Printf("%s: iOS %s predates persistent overrides, using live bootout (best effort)\n", p.Name, version)
+		fmt.Fprintf(sh.Progress(ctx), "%s: iOS %s predates persistent overrides, using live bootout (best effort)\n", p.Name, version)
 		liveDisable(ctx, d.UDID, labels)
 	}
 	if !o.Headless {
-		openSimulator(d.UDID)
+		openSimulator(ctx, d.UDID)
 	}
-	fmt.Printf("%s: ready — %d daemons disabled, udid %s\n", p.Name, len(labels), d.UDID)
-	return nil
+	fmt.Fprintf(sh.Progress(ctx), "%s: ready — %d daemons disabled, udid %s\n", p.Name, len(labels), d.UDID)
+	return d.UDID, ctx.Err()
 }
 
 // Down stops the profile's simulator if it is not already shut down.
@@ -832,13 +827,13 @@ func Down(ctx context.Context, p Profile) error {
 	}
 	d, _, ok := list.find(p.Device)
 	if !ok || d.State == "Shutdown" {
-		fmt.Printf("%s: not running\n", p.Name)
+		fmt.Fprintf(sh.Progress(ctx), "%s: not running\n", p.Name)
 		return nil
 	}
 	if err := shutdownAndWait(ctx, d.UDID, d.State); err != nil {
 		return err
 	}
-	fmt.Printf("%s: stopped\n", p.Name)
+	fmt.Fprintf(sh.Progress(ctx), "%s: stopped\n", p.Name)
 	return nil
 }
 
@@ -869,7 +864,7 @@ func Restore(ctx context.Context, p Profile) error {
 		if err := writeDisableStore(path, nil, AllLabels()); err != nil {
 			return fmt.Errorf("restore disable store: %w", err)
 		}
-		fmt.Printf("%s: restored all managed daemons\n", p.Name)
+		fmt.Fprintf(sh.Progress(ctx), "%s: restored all managed daemons\n", p.Name)
 		return nil
 	}
 
@@ -878,7 +873,7 @@ func Restore(ctx context.Context, p Profile) error {
 			return err
 		}
 	}
-	fmt.Printf("%s: restored all managed daemons\n", p.Name)
+	fmt.Fprintf(sh.Progress(ctx), "%s: restored all managed daemons\n", p.Name)
 	return nil
 }
 
@@ -1073,14 +1068,16 @@ func parsePSLine(line string) (pid, ppid int, cpu float64, cmd string, ok bool) 
 }
 
 func parseFootprintBytes(out string) (int64, bool) {
-	if m := summaryFootprintRe.FindStringSubmatch(out); len(m) == 2 {
-		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-			return n, true
+	for _, prefix := range []string{"Summary Footprint:", "phys_footprint:"} {
+		_, rest, ok := strings.Cut(out, prefix)
+		if !ok {
+			continue
 		}
-	}
-	if m := physFootprintRe.FindStringSubmatch(out); len(m) == 2 {
-		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-			return n, true
+		value, _, ok := strings.Cut(rest, "B")
+		if ok {
+			if n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64); err == nil && n >= 0 {
+				return n, true
+			}
 		}
 	}
 	return 0, false

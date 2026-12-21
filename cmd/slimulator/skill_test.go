@@ -378,3 +378,46 @@ func TestStubFrontmatter(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillPreservesUserFilesAndLinks(t *testing.T) {
+	dir := chdirTemp(t)
+	target := filepath.Join(dir, ".agents", "skills", "slimulator", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	custom := skills.SlimulatorStub + "\n# local changes\n"
+	if err := os.WriteFile(target, []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	checkSkipped := func() {
+		t.Helper()
+		for _, sub := range []string{"setup", "remove"} {
+			data := runData(t, "skill", sub, "--project", "--agent=codex", "--json")
+			if skipped, _ := data["skipped"].([]any); len(skipped) != 1 {
+				t.Fatalf("%s: %+v", sub, data)
+			}
+		}
+		if b, err := os.ReadFile(target); err != nil || string(b) != custom {
+			t.Fatalf("modified file: %q, %v", b, err)
+		}
+	}
+	checkSkipped()
+	other := filepath.Join(dir, "other")
+	if err := os.Rename(target, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, target); err != nil {
+		t.Fatal(err)
+	}
+	checkSkipped()
+	external := t.TempDir()
+	if err := os.Symlink(external, filepath.Join(dir, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runJSON(t, "init", "--project", "--agent=claude-code", "--json"); code == 0 {
+		t.Fatal("init followed a project directory symlink")
+	}
+	if entries, err := os.ReadDir(external); err != nil || len(entries) != 0 {
+		t.Fatalf("external directory changed: %v %v", entries, err)
+	}
+}

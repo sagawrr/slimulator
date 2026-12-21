@@ -7,11 +7,16 @@ Thanks for helping make simulators lighter!
 Requirements: Go 1.22+. No third-party dependencies — please keep it that way.
 
 ```sh
-make build      # go build -o bin/slimulator ./cmd/slimulator
+make build      # stripped, path-trimmed bin/slimulator
+make tiny       # bin/slimulator-tiny, inlining disabled
+make debug      # bin/slimulator-debug, symbols retained
+make bench      # byte size, CLI timings and allocation counts
 make vet        # go vet ./...
 make test       # go test ./...
 make check      # fmt + vet + test + build
 ```
+
+For repeatable comparisons, use the same Go toolchain, host and build flags. The log benchmark reads the last 50 lines of an 8 MiB file. CLI benchmarks run in-process and exclude process startup. Run `go test -race ./...` to check concurrent profile handling.
 
 The unit tests are pure Go (no simulator or emulator needed). They cover config
 patching, trim-list invariants, the iOS disable store, label/category rules,

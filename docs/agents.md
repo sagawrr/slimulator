@@ -2,14 +2,13 @@
 
 A guide for agents (or scripts) that **use** slimulator to boot, drive, and
 measure slim Android emulators and iOS simulators. For developing the repo
-itself, see [AGENTS.md](../AGENTS.md). The same guide is embedded in the
-binary: `slimulator skill` always prints the version-matched guide.
+itself, see [AGENTS.md](../AGENTS.md). Run `slimulator skill` for the version-matched guide embedded in the binary.
 
 ## Install
 
 ```sh
 # from a checkout:
-go build -o bin/slimulator ./cmd/slimulator && export PATH="$PWD/bin:$PATH"
+make build && export PATH="$PWD/bin:$PATH"
 # or, once installed onto PATH:
 go install github.com/sagawrr/slimulator/cmd/slimulator@latest
 ```
@@ -24,25 +23,33 @@ slimulator skill setup --agent claude-code,codex   # restrict targets
 slimulator skill status --json          # what is installed where
 ```
 
-`slimulator init` is an alias for `slimulator skill setup`. `skill remove`
-uninstalls (customized stubs are skipped).
+`slimulator init` is an alias for `slimulator skill setup`. Setup and removal
+leave customized files untouched and list them in `data.skipped`.
 
 ## Golden rules
 
-1. **Pass `--json`** for anything you parse. stdout is then exactly one JSON
-   document; progress goes to stderr. Parse stdout only.
-2. **`up` is idempotent** — an already-running profile is left as is. Never
-   run two `up`s for the same profile at the same time.
+1. **Parse only stdout.** `--json` returns one envelope, including for help
+   and usage errors. `logs -f --json` streams NDJSON line events. `apksim`
+   passes its arguments and output through.
+2. **Reuse existing devices.** Android `up` waits for boot completion and
+   a responsive package manager, even when reusing a running device. iOS may
+   restart to apply changed daemon settings. On macOS and Linux conflicting
+   writes to the same profile fail with a retryable error. Wait for the first
+   command to finish before retrying.
 3. **Headless is automatic.** When an agent harness env var, `CI`, or a
    non-terminal stdout is detected, `up` shows no window. Don't pass
    `--headless` yourself; pass `--window` only if the user explicitly wants
    to see the device. `SLIMULATOR_HEADLESS=1|0` forces it either way.
-4. **Give `setup`, `bake`, and `up` a generous tool timeout** (5 min) or pass
-   `--timeout 5m` (exit 124 on timeout).
+4. **Allow time for setup** in your runner, especially for image downloads.
+   Only `up` and `bake` accept `--timeout 5m` (exit 124 on timeout).
 5. **`-q` with `up` prints only the device id** — the adb serial (Android) or
    UDID (iOS), one per line, perfect for shell capture.
 6. Don't edit trim lists in a repo checkout; pass `--keep pkg,label` to keep
    packages or daemons enabled.
+
+Setup reuses compatible Android AVDs and preserves other iOS devices.
+`setup --recreate` erases Android AVD data and snapshots. Use it only for an
+explicitly requested reset after backing up. Ordinary retries use plain `setup`.
 
 ## JSON envelope and exit codes
 
@@ -82,7 +89,7 @@ Env vars: `SLIMULATOR_OUTPUT=json` (same as `--json` everywhere),
 slimulator doctor --json          # {"ok":true,"problems":[]} when ready
 slimulator status --json          # per-profile state (running/stopped/not-set-up)
 
-# One-time Android setup + golden snapshot (then boots take ~4 s)
+# One-time Android setup + golden snapshot
 slimulator setup android-slim
 slimulator bake  android-slim     # iOS profiles need no bake
 # iOS: slimulator setup iphone-18
@@ -107,7 +114,7 @@ xcrun simctl openurl "$UDID" "https://example.com"
 
 # One APK, no emulator (~200 MB, ~0.5 s to first frame)
 slimulator apksim path/to/app.apk --headless --timeout 30
-slimulator apksim -- screenshot demo shot.png   # tool passthrough
+slimulator apksim screenshot demo shot.png   # tool passthrough
 
 # Inspect and stop
 slimulator measure --json                 # host memory/CPU + guest RAM or launchd jobs
@@ -121,7 +128,8 @@ groups: `android`, `ios`, `all`.
 ## CI (GitHub Actions)
 
 Android works on macOS and Linux runners; iOS profiles need macOS + Xcode.
-Caching the baked snapshot between runs turns boots into ~4 s.
+Use the same API and `--low-cpu` setting for `bake` and `up`. An incompatible
+snapshot triggers a slower cold boot. Keep the default refresh rate for UI tests.
 
 ```yaml
 jobs:
@@ -140,7 +148,8 @@ jobs:
         run: SERIAL=$(slimulator up android-slim -q) && echo "SERIAL=$SERIAL" >> "$GITHUB_ENV"
       - run: adb -s "$SERIAL" install -r app/build/outputs/apk/debug/app-debug.apk
       - run: adb -s "$SERIAL" shell monkey -p com.example.app -c android.intent.category.LAUNCHER 1
-      - run: slimulator down all
+      - if: always()
+        run: slimulator down android-slim
 
   ios:
     runs-on: macos-latest
@@ -151,7 +160,8 @@ jobs:
       - run: UDID=$(slimulator up iphone-18 -q) && echo "UDID=$UDID" >> "$GITHUB_ENV"
       - run: xcrun simctl install "$UDID" Build/Products/App.app
       - run: xcrun simctl launch "$UDID" com.example.app
-      - run: slimulator down all
+      - if: always()
+        run: slimulator down iphone-18
 ```
 
 `up` is already headless in CI (the `CI` env var is set), and JSON output can
@@ -166,6 +176,8 @@ be forced for the whole job with `SLIMULATOR_OUTPUT=json`.
 | `not_set_up` (exit 3) | `slimulator setup <profile>` |
 | `not_running` (exit 3) | `slimulator up <profile>` |
 | Need a package or daemon kept | `--keep <items>` on `up` (and `bake` for Android) |
+| Device panel cannot identify a running emulator | Keep `HOME` consistent across the emulator and device tools. Set `ANDROID_AVD_HOME` to isolate AVD files. Check `slimulator status --json`. |
+| Blank `android-slim` screenshot | Open the app first. If the device predates the update, restart it with `slimulator down android-slim` and `slimulator up android-slim` when safe. Existing snapshots work. |
 | Want stock behavior back | `slimulator restore <profile>` |
 | iOS logs | `xcrun simctl spawn "$UDID" log show --last 1m --style compact` (`logs` covers Android only) |
 | Missing tools | `slimulator doctor --json`, fix `problems[].message` |

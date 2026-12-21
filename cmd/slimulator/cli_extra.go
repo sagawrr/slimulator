@@ -1,13 +1,14 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -48,6 +49,12 @@ type envelope struct {
 	Error         *apiError `json:"error"`
 }
 
+type busyError struct{ profile string }
+
+func (e busyError) Error() string {
+	return e.profile + ": another slimulator operation is in progress"
+}
+
 // usageError marks a validation/usage failure (exit 2).
 type usageError struct{ msg string }
 
@@ -68,14 +75,21 @@ func isTTY(w io.Writer) bool {
 	return fi.Mode()&os.ModeCharDevice != 0 && os.Getenv("TERM") != "dumb"
 }
 
-func emitJSON(w io.Writer, cmd string, data any, aerr *apiError) {
+func emitJSON(w, stderr io.Writer, cmd string, data any, aerr *apiError) int {
 	env := envelope{SchemaVersion: 1, OK: aerr == nil, Command: cmd, Data: data, Error: aerr}
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	if isTTY(w) {
 		enc.SetIndent("", "  ")
 	}
-	_ = enc.Encode(env)
+	if err := enc.Encode(env); err != nil {
+		fmt.Fprintln(stderr, "error: write JSON:", err)
+		return exitRuntime
+	}
+	if aerr != nil {
+		return aerr.ExitCode
+	}
+	return exitOK
 }
 
 func classifyError(err error) apiError {
@@ -83,11 +97,15 @@ func classifyError(err error) apiError {
 	if errors.As(err, &ue) {
 		return apiError{Code: "usage_error", Message: ue.msg, Hint: "run: slimulator help", ExitCode: exitUsage}
 	}
+	var busy busyError
+	if errors.As(err, &busy) {
+		return apiError{Code: "runtime_error", Message: busy.Error(), Hint: "run: slimulator status " + busy.profile + " --json, then retry when the other command finishes", ExitCode: exitRuntime, Retryable: true}
+	}
 	msg := err.Error()
 	low := strings.ToLower(msg)
 	switch {
 	case errors.Is(err, context.Canceled):
-		return apiError{Code: "canceled", Message: "canceled", ExitCode: exitCanceled}
+		return apiError{Code: "canceled", Message: "canceled", Hint: "run: slimulator status --json", ExitCode: exitCanceled}
 	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(low, "timed out") || strings.Contains(low, "deadline exceeded"):
 		return apiError{Code: "timeout", Message: msg,
 			Hint:     "raise --timeout, check `slimulator logs <profile>`, or retry with `slimulator up <profile> --cold`",
@@ -96,8 +114,11 @@ func classifyError(err error) apiError {
 		return apiError{Code: "not_running", Message: msg, Hint: "run: slimulator up <profile>", ExitCode: exitNotReady}
 	case strings.Contains(low, "not set up"):
 		return apiError{Code: "not_set_up", Message: msg, Hint: "run: slimulator setup <profile>", ExitCode: exitNotReady}
+	case strings.Contains(low, "cannot identify emulator"):
+		return apiError{Code: "runtime_error", Message: msg, ExitCode: exitRuntime,
+			Hint: "check that the emulator and device tools share HOME, then run slimulator status --json. Use ANDROID_AVD_HOME to isolate AVDs"}
 	}
-	return apiError{Code: "runtime_error", Message: msg, ExitCode: exitRuntime}
+	return apiError{Code: "runtime_error", Message: msg, Hint: "run: slimulator doctor --json", ExitCode: exitRuntime}
 }
 
 func severity(code int) int {
@@ -130,28 +151,9 @@ func classifyErrors(errs []error) apiError {
 		}
 	}
 	if !found {
-		return apiError{Code: "runtime_error", Message: "unknown error", ExitCode: exitRuntime}
+		return classifyError(errors.New("unknown error"))
 	}
 	return best
-}
-
-// captureStdout redirects os.Stdout (used by the package functions for
-// progress messages) to dst while fn runs, so --json / --quiet keep stdout
-// clean for the final result.
-func captureStdout(dst io.Writer, fn func()) {
-	orig := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		fn()
-		return
-	}
-	os.Stdout = w
-	done := make(chan struct{})
-	go func() { _, _ = io.Copy(dst, r); _ = r.Close(); close(done) }()
-	fn()
-	_ = w.Close()
-	os.Stdout = orig
-	<-done
 }
 
 // ---- version ----
@@ -168,6 +170,9 @@ func versionInfo() versionData {
 	v := version
 	commit := ""
 	if bi, ok := debug.ReadBuildInfo(); ok {
+		if v == "dev" && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			v = bi.Main.Version
+		}
 		for _, s := range bi.Settings {
 			if s.Key == "vcs.revision" {
 				commit = s.Value
@@ -197,34 +202,27 @@ func levenshtein(a, b string) int {
 	for j := range prev {
 		prev[j] = j
 	}
+	cur := make([]int, lb+1)
 	for i := 1; i <= la; i++ {
-		cur := make([]int, lb+1)
 		cur[0] = i
 		for j := 1; j <= lb; j++ {
 			cost := 1
 			if a[i-1] == b[j-1] {
 				cost = 0
 			}
-			cur[j] = min3(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
 		}
-		prev = cur
+		prev, cur = cur, prev
 	}
 	return prev[lb]
-}
-
-func min3(a, b, c int) int {
-	if b < a {
-		a = b
-	}
-	if c < a {
-		a = c
-	}
-	return a
 }
 
 func suggest(word string, candidates []string) string {
 	best, bestD := "", 3
 	for _, c := range candidates {
+		if len(word) >= len(c)+bestD || len(c) >= len(word)+bestD {
+			continue
+		}
 		if d := levenshtein(word, c); d < bestD {
 			best, bestD = c, d
 		}
@@ -252,17 +250,18 @@ var profileDescriptions = map[string]string{
 }
 
 func profileInfos() []profileInfo {
-	var out []profileInfo
+	out := make([]profileInfo, 0, len(android.Profiles)+len(ios.Profiles))
 	for _, p := range android.Profiles {
 		out = append(out, profileInfo{
 			Name: p.Name, Platform: "android", Description: profileDescriptions[p.Name],
 			MemoryMB: p.MemoryMB, Cores: p.Cores, Packages: android.TrimCount(p),
 		})
 	}
+	daemons := ios.LabelCount()
 	for _, p := range ios.Profiles {
 		out = append(out, profileInfo{
 			Name: p.Name, Platform: "ios", Description: profileDescriptions[p.Name],
-			Daemons: len(ios.Labels(nil, nil)),
+			Daemons: daemons,
 		})
 	}
 	return out
@@ -279,24 +278,43 @@ func formatProfiles() string {
 
 // ---- measure JSON ----
 
-var (
-	reMemGB   = regexp.MustCompile(`^([0-9.]+)\s*(B|KB|MB|GB)$`)
-	reCPU     = regexp.MustCompile(`^([0-9.]+)%$`)
-	reGuestKB = regexp.MustCompile(`total\s+(\d+)\s*kB,\s*available\s+(\d+)\s*kB`)
-	reJobs    = regexp.MustCompile(`(\d+)\s+active jobs,\s*(\d+)\s+disabled`)
-)
+// Parse only the non-negative decimals emitted by platform tools. In
+// particular, ParseFloat also accepts NaN and Inf, which JSON cannot encode.
+func decimal(s string) (float64, bool) {
+	for _, c := range s {
+		if (c < '0' || c > '9') && c != '.' {
+			return 0, false
+		}
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	return f, err == nil
+}
 
 func memToBytes(s string) (int64, bool) {
-	m := reMemGB.FindStringSubmatch(strings.TrimSpace(s))
-	if m == nil {
+	s = strings.TrimSpace(s)
+	i := strings.IndexAny(s, "kKMG B\t")
+	if i < 0 {
 		return 0, false
 	}
-	f, err := strconv.ParseFloat(m[1], 64)
-	if err != nil {
+	value, ok := decimal(s[:i])
+	if !ok {
 		return 0, false
 	}
-	mult := map[string]float64{"B": 1, "KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}[m[2]]
-	return int64(f * mult), true
+	switch strings.TrimSpace(s[i:]) {
+	case "B":
+	case "KB", "kB":
+		value *= 1 << 10
+	case "MB":
+		value *= 1 << 20
+	case "GB":
+		value *= 1 << 30
+	default:
+		return 0, false
+	}
+	if value >= 1<<63 {
+		return 0, false
+	}
+	return int64(value), true
 }
 
 func measureRow(name, platform string, running bool, mem, cpu, guest string) map[string]any {
@@ -308,27 +326,30 @@ func measureRow(name, platform string, running bool, mem, cpu, guest string) map
 		row["host_mem_bytes"] = b
 	}
 	row["host_mem"] = strings.TrimSpace(mem)
-	if m := reCPU.FindStringSubmatch(strings.TrimSpace(cpu)); m != nil {
-		if f, err := strconv.ParseFloat(m[1], 64); err == nil {
+	if v, ok := strings.CutSuffix(strings.TrimSpace(cpu), "%"); ok {
+		if f, ok := decimal(v); ok {
 			row["host_cpu_pct"] = f
 		}
 	}
 	row["host_cpu"] = strings.TrimSpace(cpu)
 	row["guest"] = strings.TrimSpace(guest)
-	if m := reGuestKB.FindStringSubmatch(guest); m != nil {
-		if t, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-			row["guest_mem_total_kb"] = t
-		}
-		if a, err := strconv.ParseInt(m[2], 10, 64); err == nil {
-			row["guest_mem_available_kb"] = a
-		}
-	}
-	if m := reJobs.FindStringSubmatch(guest); m != nil {
-		if a, err := strconv.Atoi(m[1]); err == nil {
-			row["launchd_active"] = a
-		}
-		if d, err := strconv.Atoi(m[2]); err == nil {
-			row["launchd_disabled"] = d
+	// The platform packages format guest stats as "total N kB, available
+	// N kB" (either field can be missing) or "N active jobs, N disabled".
+	for _, field := range strings.Split(guest, ",") {
+		f := strings.Fields(field)
+		switch {
+		case len(f) == 3 && f[2] == "kB" && (f[0] == "total" || f[0] == "available"):
+			if n, err := strconv.ParseInt(f[1], 10, 64); err == nil && n >= 0 {
+				row["guest_mem_"+f[0]+"_kb"] = n
+			}
+		case len(f) == 3 && f[1] == "active" && f[2] == "jobs":
+			if n, err := strconv.Atoi(f[0]); err == nil && n >= 0 {
+				row["launchd_active"] = n
+			}
+		case len(f) == 2 && f[1] == "disabled":
+			if n, err := strconv.Atoi(f[0]); err == nil && n >= 0 {
+				row["launchd_disabled"] = n
+			}
 		}
 	}
 	return row
@@ -336,56 +357,144 @@ func measureRow(name, platform string, running bool, mem, cpu, guest string) map
 
 // ---- logs ----
 
-func readLastLines(path string, n int) ([]string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-	if len(lines) == 1 && lines[0] == "" {
-		return []string{}, nil
-	}
-	if n > 0 && len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return lines, nil
+// logCursor ties the tail to the exact file and offset we read so writes
+// between the initial read and the first follow poll cannot be lost.
+type logCursor struct {
+	info    os.FileInfo
+	offset  int64
+	partial strings.Builder
 }
 
-func followFile(ctx context.Context, path string, w io.Writer, asJSON bool) {
-	offset, _ := func() (int64, error) {
-		fi, err := os.Stat(path)
-		if err != nil {
-			return 0, err
+func readLogTail(path string, n int, follow bool) ([]string, *logCursor, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular log", path)
+	}
+	end := fi.Size()
+	cursor := &logCursor{info: fi, offset: end}
+	if end == 0 {
+		return []string{}, cursor, nil
+	}
+
+	// Find the start of the requested tail in fixed-size blocks. Skip a
+	// final newline, which ends the last line rather than starting a new one.
+	var block [8192]byte
+	start, blockEnd := end, end
+	for start > 0 && n > 0 {
+		blockEnd = start
+		size := min(start, int64(len(block)))
+		start -= size
+		b := block[:size]
+		if _, err := f.ReadAt(b, start); err != nil {
+			return nil, nil, err
 		}
-		return fi.Size(), nil
-	}()
+		if blockEnd == end && b[len(b)-1] == '\n' {
+			b = b[:len(b)-1]
+		}
+		for n > 0 {
+			i := bytes.LastIndexByte(b, '\n')
+			if i < 0 {
+				break
+			}
+			n--
+			if n == 0 {
+				start += int64(i + 1)
+				break
+			}
+			b = b[:i]
+		}
+	}
+	// Most tails fit in the first block, already at the end of the file.
+	var tail []byte
+	if blockEnd == end {
+		size := min(end, int64(len(block)))
+		tail = block[size-(end-start) : size]
+	} else {
+		tail, err = io.ReadAll(io.NewSectionReader(f, start, end-start))
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if follow && len(tail) > 0 && tail[len(tail)-1] != '\n' {
+		last := bytes.LastIndexByte(tail, '\n') + 1
+		cursor.partial.Write(tail[last:])
+		tail = tail[:last]
+	}
+	if len(tail) == 0 {
+		return []string{}, cursor, nil
+	}
+	lines := strings.Split(strings.TrimSuffix(string(tail), "\n"), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
+	}
+	return lines, cursor, nil
+}
+
+func (c *logCursor) poll(ctx context.Context, path string, emit func(string) error) error {
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular log", path)
+	}
+	if fi.Size() < c.offset || !os.SameFile(c.info, fi) {
+		c.info, c.offset = fi, 0
+		c.partial.Reset()
+	}
+	if fi.Size() == c.offset {
+		return nil
+	}
+	reader := bufio.NewReader(io.NewSectionReader(f, c.offset, fi.Size()-c.offset))
+	for ctx.Err() == nil {
+		b, err := reader.ReadSlice('\n')
+		c.offset += int64(len(b))
+		c.partial.Write(b)
+		switch err {
+		case nil:
+			line := strings.TrimSuffix(c.partial.String(), "\n")
+			if err := emit(strings.TrimSuffix(line, "\r")); err != nil {
+				return err
+			}
+			c.partial.Reset()
+		case bufio.ErrBufferFull:
+			continue
+		case io.EOF:
+			return nil
+		default:
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (c *logCursor) follow(ctx context.Context, path string, emit func(string) error) error {
 	t := time.NewTicker(300 * time.Millisecond)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		case <-t.C:
-			f, err := os.Open(path)
-			if err != nil {
-				continue
+			if err := c.poll(ctx, path, emit); err != nil {
+				return err
 			}
-			fi, err := f.Stat()
-			if err == nil && fi.Size() > offset {
-				buf := make([]byte, fi.Size()-offset)
-				if _, err := f.ReadAt(buf, offset); err == nil {
-					offset = fi.Size()
-					for _, line := range strings.Split(strings.TrimRight(string(buf), "\n"), "\n") {
-						if asJSON {
-							b, _ := json.Marshal(map[string]string{"line": line})
-							fmt.Fprintln(w, string(b))
-						} else {
-							fmt.Fprintln(w, line)
-						}
-					}
-				}
-			}
-			_ = f.Close()
 		}
 	}
 }
@@ -398,42 +507,44 @@ func runLogs(ctx context.Context, p parsedArgs, stdout io.Writer) (any, []error)
 	ap, ok := android.Get(name)
 	if !ok {
 		if _, isIOS := ios.Get(name); isIOS {
-			return nil, []error{fmt.Errorf("%s: iOS logs are not managed by slimulator; use: xcrun simctl spawn booted log show --last 1m --style compact", name)}
+			return nil, []error{usagef("%s: iOS logs are not managed by slimulator; use: xcrun simctl spawn booted log show --last 1m --style compact", name)}
 		}
 		return nil, []error{usagef("unknown profile %q (have: %s)", name, strings.Join(profileNames(), ", "))}
 	}
 	path := android.LogPath(ap)
-	if _, err := os.Stat(path); err != nil {
-		return nil, []error{fmt.Errorf("%s: log not found at %s (profile not set up or never booted)", name, path)}
-	}
 	n := p.logLines
 	if n <= 0 {
 		n = 50
 	}
-	lines, err := readLastLines(path, n)
+	lines, cursor, err := readLogTail(path, n, p.follow)
+	if os.IsNotExist(err) {
+		return nil, []error{fmt.Errorf("%s: log not found at %s (profile not set up or never booted)", name, path)}
+	}
 	if err != nil {
 		return nil, []error{err}
 	}
-	if p.jsonOut {
-		if p.follow {
-			// Streaming mode: NDJSON events only, no envelope.
-			for _, l := range lines {
-				b, _ := json.Marshal(map[string]string{"line": l})
-				fmt.Fprintln(stdout, string(b))
-			}
-			followFile(ctx, path, stdout, true)
-			return nil, []error{context.Canceled}
-		}
+	if p.jsonOut && !p.follow {
 		return map[string]any{"profile": name, "path": path, "lines": lines}, nil
 	}
-	for _, l := range lines {
-		fmt.Fprintln(stdout, l)
+	enc := json.NewEncoder(stdout)
+	emit := func(line string) error {
+		if p.jsonOut {
+			return enc.Encode(struct {
+				Line string `json:"line"`
+			}{line})
+		}
+		_, err := fmt.Fprintln(stdout, line)
+		return err
+	}
+	for _, line := range lines {
+		if err := emit(line); err != nil {
+			return true, []error{err}
+		}
 	}
 	if p.follow {
-		followFile(ctx, path, stdout, false)
-		return nil, []error{context.Canceled}
+		return true, []error{cursor.follow(ctx, path, emit)}
 	}
-	return map[string]any{"profile": name, "path": path, "lines": lines}, nil
+	return nil, nil
 }
 
 func androidProfileNames() []string {
@@ -449,9 +560,10 @@ func androidProfileNames() []string {
 var commandHelp = map[string]string{
 	"up": `usage: slimulator up <profile...> [flags]
 
-Boot one or more profiles. Android boots from the golden snapshot when it
-exists (~4 s) and falls back to a cold boot otherwise. Idempotent: a profile
-that is already running is left as is.
+Boot one or more profiles. Android reuses running devices, restores compatible
+snapshots or cold boots. It waits for boot completion and a responsive package
+manager. iOS may restart to apply changed daemon overrides. Device IDs are
+printed in profile order after all requested boots succeed.
 
 profiles: android-slim, android-google, iphone-18, iphone-duo; groups: android, ios, all
 
@@ -460,7 +572,7 @@ flags:
                       and non-terminal stdout; set SLIMULATOR_HEADLESS=0 to disable)
   --window            force a window even when headless would be automatic
   --cold              skip the golden snapshot (full boot)
-  --low-cpu           30 fps display + guest GLES (lowest CPU; must match bake)
+  --low-cpu           30 fps display + guest GLES (must match bake)
   --timeout DUR       give up after DUR (e.g. 90s, 5m); exit 124 on timeout
   --api VERSION       Android system image API level (default {{api}})
   --except CATS       iOS daemon categories to keep running (comma list)
@@ -483,14 +595,16 @@ examples:
   slimulator down android-slim
   slimulator down all
 `,
-	"setup": `usage: slimulator setup <profile...> [--api VERSION]
+	"setup": `usage: slimulator setup <profile...> [--api VERSION] [--recreate]
 
 Create AVDs / simulators for the profiles. Android system images are
-downloaded automatically when missing (large, one-time). Existing AVDs are
-recreated; iOS devices are reused when already present.
+downloaded automatically when missing (large, one-time). Existing devices are
+reused. Setup leaves other iOS devices intact.
 
 flags:
   --api VERSION   Android system image API level (default {{api}})
+  --recreate      replace stopped Android AVDs, erasing data and snapshots
+                  (Android profiles only, back up first)
 
 examples:
   slimulator setup android-slim android-google
@@ -499,7 +613,7 @@ examples:
 	"bake": `usage: slimulator bake <android-profile...> [flags]
 
 Cold-boot an Android profile, apply slimming and save the golden snapshot
-(slimulator_clean) so later boots take ~4 s. Re-run after changing trim lists,
+(slimulator_clean) for faster boots. Re-run after changing trim lists,
 --api, or --low-cpu.
 
 flags:
@@ -514,8 +628,8 @@ examples:
 `,
 	"restore": `usage: slimulator restore <profile...>
 
-Re-enable the Android packages or iOS daemons slimulator disabled (back to
-stock behavior). The profile must be running.
+Re-enable managed Android packages on a running emulator. On modern iOS
+runtimes this shuts down the simulator and removes managed daemon overrides.
 
 examples:
   slimulator restore android-slim
@@ -544,7 +658,8 @@ examples:
 
 Print the tail of an Android profile's emulator log
 (~/.slimulator/<profile>.log). -f follows new output (Ctrl-C to stop).
-With --json each line is emitted as {"line": "..."} (NDJSON).
+With --json the envelope contains data.lines. With -f --json each line
+is emitted as {"line": "..."} (NDJSON), without a final envelope.
 
 examples:
   slimulator logs android-slim -n 100
@@ -564,7 +679,7 @@ common flags: --headless, --timeout SEC, --profile phone|tablet|foldable|phone-s
 examples:
   slimulator apksim examples/hello/hello.apk --headless --timeout 30
   slimulator apksim app.apk --headless --timeout 20 --instance demo
-  slimulator apksim -- screenshot demo /tmp/shot.png
+  slimulator apksim screenshot demo /tmp/shot.png
 `,
 	"profiles": `usage: slimulator profiles [--json]
 
@@ -591,6 +706,7 @@ examples:
 	"skill": `usage: slimulator skill [setup|remove|status] [flags]
 
 Print the agent guide, or manage the slimulator agent skill stub.
+Setup and removal leave customized files and symlinks unchanged.
 
   (no subcommand)  print the full agent guide embedded in this binary
   setup            install the stub SKILL.md (alias: slimulator init)

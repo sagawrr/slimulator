@@ -1,13 +1,13 @@
 # slimulator
 
-> Zero-dependency Go CLI for lightweight Android emulators and iOS simulators: 2.25 GB Android with 4 s golden-snapshot boots (vs ~7.8 GB stock), 672 MB iOS with 1–2% idle CPU (254 launchd daemons disabled), and 203 MB single-APK runs via Google apksim with no emulator. Headless and JSON-first for AI coding agents and CI/CD.
+> Zero-dependency Go CLI for lightweight Android emulators and iOS simulators: 2.25 GB Android with golden-snapshot boots (vs ~7.8 GB stock), 672 MB iOS with 1–2% idle CPU (254 launchd daemons disabled), and 203 MB single-APK runs via Google apksim with no emulator. Headless and JSON-first for AI coding agents and CI/CD.
 
 - **Repository:** https://github.com/sagawrr/slimulator
 - **Install:** `go install github.com/sagawrr/slimulator/cmd/slimulator@latest`
-- **Profiles:** `android-slim` (2.25 GB, 4 s snapshot boot), `android-google` (3.2 GB, Google APIs), `iphone-18` (672 MB, 1–2% idle CPU), `iphone-duo`, `apksim <app.apk>` (203 MB, ~0.5 s, no emulator)
+- **Profiles:** `android-slim` (2.25 GB, 2.51 s median snapshot boot on M4 Pro), `android-google` (3.2 GB, Google APIs), `iphone-18` (672 MB, 1–2% idle CPU), `iphone-duo`, `apksim <app.apk>` (203 MB, ~0.5 s, no emulator)
 - **Groups:** `android`, `ios`, `all`
 - **Core commands:** `setup`, `bake`, `up`, `down`, `restore`, `measure`, `status`, `logs`, `apksim`, `profiles`, `skill`, `init`, `doctor`, `version`
-- **Automation contract:** `--json` (or `SLIMULATOR_OUTPUT=json`) prints one JSON envelope (`schema_version: 1`) on stdout; `up -q` prints only device IDs (adb serial / iOS UDID); `up` auto-detects AI agents, CI, and non-TTY stdout to boot headlessly.
+- **Automation contract:** `--json` (or `SLIMULATOR_OUTPUT=json`) prints one JSON envelope (`schema_version: 1`) on stdout except for `logs -f` (NDJSON) and `apksim` (raw passthrough). `up -q` prints only device IDs (adb serial / iOS UDID); `up` auto-detects AI agents, CI, and non-TTY stdout to boot headlessly.
 - **Exit codes:** `0` ok, `1` runtime error, `2` usage, `3` not set up / not running, `124` timeout, `130` interrupted.
 
 ## Docs

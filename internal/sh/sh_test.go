@@ -2,6 +2,7 @@ package sh
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -66,8 +67,8 @@ func TestOutErrorFormatting(t *testing.T) {
 func TestOutTimeoutAndCancel(t *testing.T) {
 	start := time.Now()
 	_, err := OutTimeout(100*time.Millisecond, "sleep", "10")
-	if err == nil {
-		t.Fatal("expected timeout error")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline, got %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Errorf("timeout took too long: %v", elapsed)
@@ -76,7 +77,7 @@ func TestOutTimeoutAndCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = OutContext(ctx, "sleep", "10")
-	if err == nil {
-		t.Fatal("expected canceled error")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
 	}
 }

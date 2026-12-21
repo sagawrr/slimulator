@@ -1,6 +1,7 @@
 package ios
 
 import (
+	"context"
 	"errors"
 	"math"
 	"os"
@@ -28,6 +29,9 @@ func TestLabelsAndCategoriesDeterministic(t *testing.T) {
 	}
 
 	all := AllLabels()
+	if LabelCount() != len(all) {
+		t.Fatalf("profile count %d, actual %d", LabelCount(), len(all))
+	}
 	if len(all) < 150 {
 		t.Fatalf("expected >=150 labels, got %d", len(all))
 	}
@@ -50,7 +54,7 @@ func TestLabelsAndCategoriesDeterministic(t *testing.T) {
 		}
 		seen[l] = true
 	}
-	for _, keep := range []string{"assistantd", "gamed", "sharingd"} {
+	for _, keep := range []string{"assistantd", "gamed", "sharingd", "nanoregistryd", "sleepd"} {
 		if seen["com.apple."+keep] {
 			t.Errorf("%s must never be disabled", keep)
 		}
@@ -431,7 +435,7 @@ func TestOpenSimulatorPrefersDeviceHub(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	openSimulator("UDID-1")
+	openSimulator(context.Background(), "UDID-1")
 	b, _ := os.ReadFile(logPath)
 	if got := strings.TrimSpace(string(b)); got != "-b com.apple.dt.Devices" {
 		t.Fatalf("open calls = %q, want only Device Hub", got)
@@ -448,10 +452,109 @@ func TestOpenSimulatorFallsBackToSimulatorApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	openSimulator("UDID-2")
+	openSimulator(context.Background(), "UDID-2")
 	b, _ := os.ReadFile(logPath)
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
 	if len(lines) != 2 || !strings.Contains(lines[1], "-a Simulator") || !strings.Contains(lines[1], "UDID-2") {
 		t.Fatalf("open calls = %q, want Device Hub attempt then Simulator.app fallback", lines)
+	}
+}
+
+func TestSetupPreservesOtherSimulators(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("DEVELOPER_DIR", dir)
+	t.Setenv("PATH", dir)
+	t.Setenv("CALLS", filepath.Join(dir, "calls"))
+	const script = `#!/bin/sh
+echo "$*" >> "$CALLS"
+case "$*" in
+"simctl list runtimes -j")
+  echo '{"runtimes":[{"identifier":"runtime.iOS-27-3","version":"27.3","isAvailable":true,"supportedDeviceTypes":[{"name":"iPhone 18 Pro","identifier":"type"}]}]}' ;;
+"simctl list devices -j")
+  echo '{"devices":{"runtime.iOS-26-0":[{"name":"slimulator-iphone-18","udid":"OLD","state":"Booted","isAvailable":true}],"runtime.iOS-27-3":[{"name":"slimulator-iphone-18","udid":"NEW","state":"Shutdown","isAvailable":true},{"name":"slimulator-iphone-18","udid":"DUP","state":"Shutdown","isAvailable":true}]}}' ;;
+*) exit 1;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "xcrun"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d, _, err := setup(context.Background(), Profiles[0])
+	if err != nil || d.UDID != "NEW" {
+		t.Fatalf("setup: %+v %v", d, err)
+	}
+	b, err := os.ReadFile(os.Getenv("CALLS"))
+	if err != nil || string(b) != "simctl list runtimes -j\nsimctl list devices -j\n" {
+		t.Fatalf("unexpected calls %q %v", b, err)
+	}
+}
+
+func TestUpStartsAndWaitsWithBootstatus(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("DEVELOPER_DIR", dir)
+	t.Setenv("PATH", dir)
+	t.Setenv("CALLS", filepath.Join(dir, "calls"))
+	// A pre-18.5 runtime never touches the host's persistent override store.
+	const script = `#!/bin/sh
+echo "$1 $2 $3 $4" >> "$CALLS"
+case "$*" in
+"simctl list devices -j")
+  echo '{"devices":{"runtime.iOS-17-1":[{"name":"slimulator-iphone-18","udid":"TEST","state":"Shutdown","isAvailable":true}]}}' ;;
+"simctl bootstatus TEST -b") exit "$BOOT_RESULT" ;;
+"simctl spawn TEST /bin/sh "*) exit 0 ;;
+*) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "xcrun"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []string{"0", "1"} {
+		t.Setenv("BOOT_RESULT", result)
+		id, err := Up(context.Background(), Profiles[0], Options{Headless: true})
+		want := "simctl list devices -j\nsimctl bootstatus TEST -b\n"
+		if result == "0" {
+			if err != nil || id != "TEST" {
+				t.Fatalf("up: %q %v", id, err)
+			}
+			want += "simctl spawn TEST /bin/sh\n"
+		} else if err == nil || id != "" {
+			t.Fatalf("bootstatus failure ignored: %q %v", id, err)
+		}
+		b, err := os.ReadFile(os.Getenv("CALLS"))
+		if err != nil || string(b) != want {
+			t.Fatalf("unexpected calls %q %v", b, err)
+		}
+		if err := os.Remove(os.Getenv("CALLS")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDisableStoreNoOpAndDirectorySymlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "disabled.plist")
+	labels := []string{"com.apple.test"}
+	if err := writeDisableStore(path, labels, labels); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDisableStore(path, labels, labels); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("unchanged store replaced: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "linked")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDisableStore(filepath.Join(link, "disabled.plist"), nil, labels); err == nil {
+		t.Fatal("wrote through directory symlink")
+	}
+	if !storeMatches(path, labels, labels) {
+		t.Fatal("target modified")
 	}
 }

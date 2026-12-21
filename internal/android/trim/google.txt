@@ -44,7 +44,6 @@ com.android.providers.userdictionary
 com.android.quicksearchbox
 com.android.rkpdapp
 com.android.safetycenter.resources
-com.android.sdksandbox
 com.android.simappdialog
 com.android.soundpicker
 com.android.stk
@@ -106,7 +105,6 @@ com.google.android.partnersetup
 com.google.android.printservice.recommendation
 com.google.android.projection.gearhead
 com.google.android.rkpdapp
-com.google.android.sdksandbox
 com.google.android.settings.intelligence
 com.google.android.soundpicker
 com.google.android.tag

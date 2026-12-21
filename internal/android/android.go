@@ -14,14 +14,14 @@ package android
 import (
 	"bufio"
 	"context"
-	"embed"
+	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -32,8 +32,11 @@ import (
 	"github.com/sagawrr/slimulator/internal/sh"
 )
 
-//go:embed trim/*.txt
-var trimFS embed.FS
+//go:embed trim/slim.txt
+var slimPackages string
+
+//go:embed trim/google.txt
+var googlePackages string
 
 // DefaultAPI is the newest system image slimulator targets. Google APIs (4 KB
 // page) images are used on purpose: Play-store images use ~40% more RAM and
@@ -48,11 +51,6 @@ const (
 	longTimeout  = 60 * time.Second
 	downTimeout  = 20 * time.Second
 	downPoll     = 300 * time.Millisecond
-)
-
-var (
-	physFootprintRe = regexp.MustCompile(`phys_footprint:\s+([^\n]+)`)
-	pkgNameRe       = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$`)
 )
 
 // Profile is one fixed emulator configuration.
@@ -83,9 +81,10 @@ func Get(name string) (Profile, bool) {
 }
 
 type Options struct {
+	Recreate bool // setup only: explicitly replace existing AVD data
 	Headless bool
 	Cold     bool     // skip snapshot load
-	LowCPU   bool     // 30 fps + GuestAngle: lowest CPU, less smooth rendering
+	LowCPU   bool     // 30 fps + GuestAngle, less smooth rendering
 	API      string   // system image API, default DefaultAPI
 	Keep     []string // packages to leave enabled
 }
@@ -387,7 +386,7 @@ func readBakedMeta(p Profile) (bakedMeta, bool) {
 }
 
 func writeBakedMeta(p Profile, m bakedMeta) error {
-	if err := os.MkdirAll(stateDir(), 0o755); err != nil {
+	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
 		return err
 	}
 	m.Keep = normalizeKeep(m.Keep)
@@ -400,12 +399,28 @@ func writeBakedMeta(p Profile, m bakedMeta) error {
 }
 
 func hasSnapshot(p Profile) bool {
+	_, ok := snapshotMeta(p)
+	return ok
+}
+
+func snapshotMeta(p Profile) (bakedMeta, bool) {
 	m, ok := readBakedMeta(p)
 	if !ok || m.Snapshot != GoldenSnapshot {
-		return false
+		return m, false
 	}
-	entries, err := os.ReadDir(snapshotDir(p))
-	return err == nil && len(entries) > 0
+	return m, snapshotFilesPresent(p)
+}
+
+// A failed save can leave screenshots, hardware.ini or metadata without RAM.
+func snapshotFilesPresent(p Profile) bool {
+	dir := snapshotDir(p)
+	for _, name := range []string{"snapshot.pb", "ram.bin"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // snapshotCompatible reports whether a baked snapshot can be loaded for the
@@ -421,8 +436,8 @@ func snapshotCompatible(m bakedMeta, o Options) (bool, string) {
 	return true, ""
 }
 
-func warnf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "warning: "+format+"\n", args...)
+func warnf(ctx context.Context, format string, args ...any) {
+	fmt.Fprintf(sh.Progress(ctx), "warning: "+format+"\n", args...)
 }
 
 func avdExists(p Profile) bool {
@@ -454,13 +469,33 @@ func imagePkg(p Profile, api string) string {
 	return fmt.Sprintf("system-images;android-%s;%s;%s", api, p.Tag, abi())
 }
 
-// Setup installs the profile's system image if needed and (re)creates its AVD.
+func checkStopped(ctx context.Context, p Profile, includeOffline bool) error {
+	serials, err := runningSerials(ctx, includeOffline)
+	if err != nil {
+		return fmt.Errorf("%s: cannot check running emulators: %w", p.Name, err)
+	}
+	if s := serials[p.AVD]; s != "" {
+		return fmt.Errorf("%s: already running as %s; run down before setup", p.Name, s)
+	}
+	return nil
+}
+
+// Setup creates a missing AVD. Replacing an existing AVD requires an
+// explicit opt-in and an unambiguous check that it is stopped.
 func Setup(ctx context.Context, p Profile, o Options) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if s := serialContext(ctx, p); s != "" {
-		return fmt.Errorf("%s: already running as %s; run down before setup", p.Name, s)
+	if err := checkStopped(ctx, p, o.Recreate); err != nil {
+		return err
+	}
+	if !o.Recreate && avdExists(p) {
+		path := filepath.Join(avdHome(), p.AVD+".avd", "config.ini")
+		if err := patchConfigForAPI(path, p, o.api()); err != nil {
+			return err
+		}
+		fmt.Fprintf(sh.Progress(ctx), "%s: reusing existing AVD\n", p.Name)
+		return nil
 	}
 	if pr := Doctor(); len(pr) > 0 {
 		return fmt.Errorf("%s", strings.Join(pr, "\n"))
@@ -468,19 +503,37 @@ func Setup(ctx context.Context, p Profile, o Options) error {
 	pkg := imagePkg(p, o.api())
 	if _, err := os.Stat(tool("system-images", "android-"+o.api(), p.Tag, abi())); err != nil {
 		sdkm, _ := findCmdlineTool("sdkmanager")
-		fmt.Println("android: installing", pkg)
+		fmt.Fprintln(sh.Progress(ctx), "android: installing", pkg)
 		cmd := exec.CommandContext(ctx, sdkm, pkg)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		// Do not let sdkmanager read a terminal or the caller's stdin.
+		cmd.Stdout, cmd.Stderr = sh.Progress(ctx), sh.Progress(ctx)
+		cmd.WaitDelay = 3 * time.Second
 		if err := cmd.Run(); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("install %s: %w", pkg, err)
+		}
+		// A download can take minutes. Recheck before overwriting any data.
+		if o.Recreate {
+			if err := checkStopped(ctx, p, true); err != nil {
+				return err
+			}
 		}
 	}
 	avdm, _ := findCmdlineTool("avdmanager")
-	fmt.Println("android: creating", p.AVD, "from", pkg)
-	cmd := exec.CommandContext(ctx, avdm,
-		"create", "avd", "--force", "-n", p.AVD, "-k", pkg, "-d", "pixel_2")
+	fmt.Fprintln(sh.Progress(ctx), "android: creating", p.AVD, "from", pkg)
+	args := []string{"create", "avd", "-n", p.AVD, "-k", pkg, "-d", "pixel_2"}
+	if o.Recreate {
+		args = append(args, "--force")
+	}
+	cmd := exec.CommandContext(ctx, avdm, args...)
+	cmd.WaitDelay = 3 * time.Second
 	cmd.Stdin = strings.NewReader("no\n")
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("avdmanager: %w: %s", err, out)
 	}
 	_ = os.Remove(bakedMarker(p)) // new AVD: no snapshot yet
@@ -488,54 +541,82 @@ func Setup(ctx context.Context, p Profile, o Options) error {
 }
 
 func patchConfig(path string, p Profile) error {
+	return patchConfigForAPI(path, p, "")
+}
+
+func patchConfigForAPI(path string, p Profile, api string) error {
 	ov := effectiveOverrides(p)
-	lines, err := readAndPatchConfigLines(path, ov)
+	lines, changed, err := readAndPatchConfigLines(path, ov)
 	if err != nil {
 		return err
+	}
+	if api != "" {
+		for _, line := range lines {
+			key, value, ok := strings.Cut(line, "=")
+			if !ok || strings.TrimSpace(key) != "image.sysdir.1" {
+				continue
+			}
+			image := filepath.ToSlash(filepath.Clean(strings.TrimSpace(value)))
+			want := "system-images/android-" + api + "/" + p.Tag + "/" + abi()
+			if image != want && !strings.HasSuffix(image, "/"+want) {
+				return fmt.Errorf("%s: existing image %q differs from %q; back up data before using setup --recreate", p.Name, image, want)
+			}
+		}
+	}
+	if !changed {
+		return nil
 	}
 	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
 }
 
-func readAndPatchConfigLines(path string, ov map[string]string) ([]string, error) {
+func readAndPatchConfigLines(path string, ov map[string]string) ([]string, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer f.Close()
 
 	var lines []string
+	changed := false
 	seen := make(map[string]bool, len(ov))
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 1<<20) // 1 MiB max line size
+	sc.Buffer(make([]byte, 4096), 1<<20) // 1 MiB max line size
 	for sc.Scan() {
 		line := sc.Text()
 		k, _, ok := strings.Cut(line, "=")
 		k = strings.TrimSpace(k)
 		if ok && k == "skin.path" {
+			changed = true
 			continue // a fixed skin path would override our resolution
 		}
 		if v, hit := ov[k]; ok && hit {
 			if seen[k] {
+				changed = true
 				continue // deduplicate override keys
 			}
-			line, seen[k] = k+"="+v, true
+			want := k + "=" + v
+			changed = changed || want != line
+			line, seen[k] = want, true
 		}
 		lines = append(lines, line)
 	}
 	if err := sc.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	keys := make([]string, 0, len(ov))
+	if len(seen) == len(ov) {
+		return lines, changed, nil
+	}
+	keys := make([]string, 0, len(ov)-len(seen))
 	for k := range ov {
-		keys = append(keys, k)
+		if !seen[k] {
+			keys = append(keys, k)
+		}
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if !seen[k] {
-			lines = append(lines, k+"="+ov[k])
-		}
+		lines = append(lines, k+"="+ov[k])
 	}
-	return lines, nil
+	return lines, true, nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
@@ -569,17 +650,20 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// adbDeviceSerials returns the serials of attached `emulator-*` devices in
-// `device` state from a single `adb devices` call (no per-device queries).
-func adbDeviceSerials(ctx context.Context) ([]string, error) {
+// adbDeviceSerials returns the serials of attached `emulator-*` devices from a single
+// `adb devices` call (no per-device queries).
+func adbDeviceSerials(ctx context.Context, includeOffline bool) ([]string, error) {
 	out, err := outWithTimeout(ctx, quickTimeout, adb(), "devices")
 	if err != nil {
 		return nil, err
 	}
+	if !strings.HasPrefix(out, "List of devices attached") {
+		return nil, fmt.Errorf("unexpected adb devices response")
+	}
 	var serials []string
 	for _, l := range strings.Split(out, "\n") {
 		f := strings.Fields(l)
-		if len(f) >= 2 && strings.HasPrefix(f[0], "emulator-") && f[1] == "device" {
+		if len(f) >= 2 && strings.HasPrefix(f[0], "emulator-") && (includeOffline || f[1] == "device") {
 			serials = append(serials, f[0])
 		}
 	}
@@ -589,52 +673,58 @@ func adbDeviceSerials(ctx context.Context) ([]string, error) {
 // RunningSerials queries `adb devices` once and concurrently resolves AVD names
 // for all attached `emulator-*` devices in `device` state, returning avdName -> serial.
 func RunningSerials(ctx context.Context) (map[string]string, error) {
-	serials, err := adbDeviceSerials(ctx)
+	return runningSerials(ctx, false)
+}
+
+func runningSerials(ctx context.Context, includeOffline bool) (map[string]string, error) {
+	serials, err := adbDeviceSerials(ctx, includeOffline)
 	if err != nil {
 		return nil, err
 	}
-	res := make(map[string]string, len(serials))
-	if len(serials) == 0 {
-		return res, nil
-	}
-	var (
-		mu sync.Mutex
-		wg sync.WaitGroup
-	)
-	for _, s := range serials {
+	names := make([]string, len(serials))
+	errs := make([]error, len(serials))
+	var wg sync.WaitGroup
+	for i, s := range serials {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			n, err := outWithTimeout(ctx, quickTimeout, adb(), "-s", s, "emu", "avd", "name")
 			if err != nil {
+				errs[i] = err
 				return
 			}
 			first, _, _ := strings.Cut(n, "\n")
 			name := strings.TrimSpace(first)
-			upper := strings.ToUpper(name)
-			if name == "" || upper == "OK" || strings.HasPrefix(upper, "KO:") {
+			if name == "" || strings.EqualFold(name, "OK") || hasKOReply(n) {
+				errs[i] = fmt.Errorf("cannot identify emulator %s", s)
 				return
 			}
-			mu.Lock()
-			res[name] = s
-			mu.Unlock()
+			names[i] = name
 		}()
 	}
 	wg.Wait()
+	res := make(map[string]string, len(serials))
+	for i, name := range names {
+		if errs[i] != nil {
+			return nil, errs[i]
+		}
+		if _, exists := res[name]; exists {
+			return nil, fmt.Errorf("multiple running emulators for AVD %s", name)
+		}
+		res[name] = serials[i]
+	}
 	return res, nil
 }
 
-func serialContext(ctx context.Context, p Profile) string {
+func serialContext(ctx context.Context, p Profile) (string, error) {
 	serials, err := RunningSerials(ctx)
-	if err != nil {
-		return ""
-	}
-	return serials[p.AVD]
+	return serials[p.AVD], err
 }
 
 // Serial returns the adb serial of the running emulator for p, or "".
 func Serial(p Profile) string {
-	return serialContext(context.Background(), p)
+	s, _ := serialContext(context.Background(), p)
+	return s
 }
 
 func tailLines(path string, n int) string {
@@ -664,33 +754,50 @@ func tailLines(path string, n int) string {
 
 // Up boots the profile and waits for Android to finish booting. If a golden
 // snapshot exists (see Bake) it is loaded instead of a cold boot.
-func Up(ctx context.Context, p Profile, o Options) error {
+func Up(ctx context.Context, p Profile, o Options) (string, error) {
+	return up(ctx, p, o, false)
+}
+
+func up(ctx context.Context, p Profile, o Options, baking bool) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if s := serialContext(ctx, p); s != "" {
-		fmt.Printf("%s: already running as %s\n", p.Name, s)
-		return nil
+	s, err := serialContext(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	if s != "" {
+		if baking {
+			return "", fmt.Errorf("%s: another emulator started before bake", p.Name)
+		}
+		// adb can see a device before Android is ready for installs. Only
+		// wait here, never tune or kill a device started by another caller.
+		serial, _, err := waitForBoot(ctx, p, s, nil)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(sh.Progress(ctx), "%s: already running as %s\n", p.Name, serial)
+		return serial, nil
 	}
 	if !avdExists(p) {
-		fmt.Printf("%s: AVD missing, running setup\n", p.Name)
+		fmt.Fprintf(sh.Progress(ctx), "%s: AVD missing, running setup\n", p.Name)
+		o.Recreate = false
 		if err := Setup(ctx, p, o); err != nil {
-			return err
+			return "", err
 		}
+	} else if err := patchConfigForAPI(filepath.Join(avdHome(), p.AVD+".avd", "config.ini"), p, o.API); err != nil {
+		// A snapshot is unsafe if the hardware overrides could not be applied.
+		return "", fmt.Errorf("%s: patch config.ini: %w", p.Name, err)
 	}
-	// Re-apply config.ini overrides on every launch so drift in existing AVDs
-	// (e.g. hw.gpu.enabled=no, oversized data partition) is fixed automatically.
-	if err := patchConfig(filepath.Join(avdHome(), p.AVD+".avd", "config.ini"), p); err != nil {
-		warnf("%s: could not patch config.ini: %v", p.Name, err)
+	var meta bakedMeta
+	var snapReady bool
+	if !o.Cold {
+		meta, snapReady = snapshotMeta(p)
 	}
-	snapReady := false
-	if !o.Cold && hasSnapshot(p) {
-		if meta, ok := readBakedMeta(p); !ok {
-			warnf("%s: baked snapshot marker unreadable; cold booting (re-run bake)", p.Name)
-		} else if ok, reason := snapshotCompatible(meta, o); !ok {
-			warnf("%s: ignoring baked snapshot (%s); cold booting (re-run bake to refresh it)", p.Name, reason)
-		} else {
-			snapReady = true
+	if snapReady {
+		if ok, reason := snapshotCompatible(meta, o); !ok {
+			warnf(ctx, "%s: ignoring baked snapshot (%s); cold booting (re-run bake to refresh it)", p.Name, reason)
+			snapReady = false
 		}
 	}
 	args := []string{"-avd", p.AVD, "-lowram", "-memory", strconv.Itoa(p.MemoryMB), "-cores", strconv.Itoa(p.Cores), "-gpu", gpuMode(),
@@ -709,7 +816,7 @@ func Up(ctx context.Context, p Profile, o Options) error {
 		args = append(args, "-no-snapshot-load")
 	}
 	if o.LowCPU {
-		// 30 fps guest display + guest-side GLES: lowest CPU, slightly
+		// 30 fps guest display + guest-side GLES: potentially lower CPU,
 		// less smooth rendering (avdslim's --low-cpu recipe).
 		// VulkanSnapshots is required so quickboot/snapshot save accepts GuestAngle.
 		args = append(args, "-vsync-rate", "30", "-feature", "GuestAngle", "-feature", "VulkanSnapshots")
@@ -721,20 +828,30 @@ func Up(ctx context.Context, p Profile, o Options) error {
 		// (which always passes Headless: true).
 		args = append(args, "-no-window")
 	}
-	if err := os.MkdirAll(stateDir(), 0o755); err != nil {
-		return err
+	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
+		return "", err
 	}
 	logPath := filepath.Join(stateDir(), p.Name+".log")
-	lf, err := os.Create(logPath)
+	lf, err := os.CreateTemp(stateDir(), ".emulator-*.log")
 	if err != nil {
-		return err
+		return "", err
+	}
+	// Publish a fresh private file without truncating a symlink or hard link.
+	if err := os.Rename(lf.Name(), logPath); err != nil {
+		_ = lf.Close()
+		_ = os.Remove(lf.Name())
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = lf.Close()
+		return "", err
 	}
 	cmd := exec.Command(emulator(), args...)
 	cmd.Stdout, cmd.Stderr = lf, lf
 	detachProcess(cmd) // outlive this process
 	if err := cmd.Start(); err != nil {
 		_ = lf.Close()
-		return err
+		return "", err
 	}
 	_ = lf.Close()
 
@@ -744,77 +861,103 @@ func Up(ctx context.Context, p Profile, o Options) error {
 	}()
 
 	if snapReady {
-		fmt.Printf("%s: booting from golden snapshot (log: ~/.slimulator/%s.log)\n", p.Name, p.Name)
+		fmt.Fprintf(sh.Progress(ctx), "%s: booting from golden snapshot (log: ~/.slimulator/%s.log)\n", p.Name, p.Name)
 	} else {
-		fmt.Printf("%s: booting (log: ~/.slimulator/%s.log)\n", p.Name, p.Name)
+		fmt.Fprintf(sh.Progress(ctx), "%s: booting (log: ~/.slimulator/%s.log)\n", p.Name, p.Name)
 	}
 
-	deadline := time.Now().Add(4 * time.Minute)
-	delay := 250 * time.Millisecond
-	const maxDelay = 2 * time.Second
+	serial, release, err := waitForBoot(ctx, p, "", waitCh)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		return "", err
+	}
+	if snapReady && fullStartup(tailLines(logPath, 100)) {
+		warnf(ctx, "%s: emulator fell back to cold boot; applying the full profile (re-run bake)", p.Name)
+		snapReady = false
+	}
+	// AOSP ATD ships with HWUI drawing disabled. Enable it before apps
+	// start, including when restoring snapshots baked with the old default.
+	var drawingErr, tuneErr error
+	if p.Tag == "aosp_atd" {
+		_, drawingErr = outWithTimeout(ctx, quickTimeout, adb(), "-s", serial, "shell",
+			`setprop debug.hwui.drawing_enabled 1 && [ "$(getprop debug.hwui.drawing_enabled)" = 1 ]`)
+		if drawingErr != nil {
+			drawingErr = fmt.Errorf("could not enable ATD drawing, screenshots may be blank: %w", drawingErr)
+		}
+	}
+	if !snapReady {
+		tuneErr = tune(ctx, serial)
+	}
+	// Android can re-enable packages during snapshot restore. Check the
+	// live inventory on each fresh boot, even if --keep has not changed.
+	n, err := trim(ctx, serial, p, o)
+	err = errors.Join(drawingErr, tuneErr, err)
+	if err := ctx.Err(); err != nil {
+		_ = cmd.Process.Kill()
+		return "", err
+	}
+	if err != nil {
+		// Never publish a golden snapshot with a partial profile.
+		if baking {
+			return serial, fmt.Errorf("%s: apply profile before bake: %w", p.Name, err)
+		}
+		warnf(ctx, "%s: applying profile failed: %v", p.Name, err)
+	}
+	fmt.Fprintf(sh.Progress(ctx), "%s: ready — Android %s on %s, %d packages disabled\n", p.Name, release, serial, n)
+	return serial, nil
+}
+
+func fullStartup(log string) bool {
+	return strings.Contains(log, "Emulator is performing a full startup") ||
+		strings.Contains(log, "Failed to load snapshot") ||
+		strings.Contains(log, "Boot completed in ")
+}
+
+// Probe both framework and package-manager readiness in one adb round trip.
+// Returning the release here also avoids a separate probe after trimming.
+const bootProbe = `if [ "$(getprop sys.boot_completed)" = 1 ]; then getprop ro.build.version.release; pm path android; fi`
+
+func waitForBoot(ctx context.Context, p Profile, serial string, exited <-chan error) (string, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	start := time.Now()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
-
-	var serial string
 	for {
 		select {
 		case <-ctx.Done():
-			_ = cmd.Process.Kill()
-			return ctx.Err()
-		case err := <-waitCh:
-			tail := tailLines(logPath, 15)
-			if tail != "" {
-				return fmt.Errorf("%s: emulator exited during boot (%v):\n%s", p.Name, err, tail)
+			return "", "", fmt.Errorf("%s: waiting for Android boot: %w", p.Name, ctx.Err())
+		case err := <-exited:
+			logPath := LogPath(p)
+			if tail := tailLines(logPath, 15); tail != "" {
+				return "", "", fmt.Errorf("%s: emulator exited during boot (%v):\n%s", p.Name, err, tail)
 			}
-			return fmt.Errorf("%s: emulator exited during boot (%v), see %s", p.Name, err, logPath)
+			return "", "", fmt.Errorf("%s: emulator exited during boot (%v), see %s", p.Name, err, logPath)
 		case <-timer.C:
-			if ctx.Err() != nil {
-				_ = cmd.Process.Kill()
-				return ctx.Err()
-			}
 			if serial == "" {
-				serial = serialContext(ctx, p)
+				serial, _ = serialContext(ctx, p)
 			}
 			if serial != "" {
-				if v, err := outWithTimeout(ctx, quickTimeout, adb(), "-s", serial, "shell", "getprop", "sys.boot_completed"); err == nil && strings.TrimSpace(v) == "1" {
-					var n int
-					if snapReady {
-						meta, _ := readBakedMeta(p)
-						var err error
-						n, err = applyKeepDelta(ctx, serial, p, meta.Keep, o.Keep)
-						if err != nil {
-							warnf("%s: applying keep delta failed: %v", p.Name, err)
-						}
-					} else {
-						if err := tune(ctx, serial); err != nil {
-							warnf("%s: guest tuning failed: %v", p.Name, err)
-						}
-						var err error
-						n, err = trim(ctx, serial, p, o)
-						if err != nil {
-							warnf("%s: trimming packages failed: %v", p.Name, err)
-						}
-					}
-					rel, _ := outWithTimeout(ctx, quickTimeout, adb(), "-s", serial, "shell", "getprop", "ro.build.version.release")
-					fmt.Printf("%s: ready — Android %s on %s, %d packages disabled\n", p.Name, rel, serial, n)
-					return nil
+				out, err := outWithTimeout(ctx, quickTimeout, adb(), "-s", serial, "shell", bootProbe)
+				release, path, _ := strings.Cut(out, "\n")
+				if err == nil && release != "" && strings.HasPrefix(path, "package:") {
+					return serial, strings.TrimSpace(release), nil
+				}
+				if err != nil {
+					// adb can reconnect on a different port while booting.
+					serial = ""
 				}
 			}
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				_ = cmd.Process.Kill()
-				return fmt.Errorf("%s: timed out waiting for boot, see ~/.slimulator/%s.log", p.Name, p.Name)
-			}
-			if delay > remaining {
-				delay = remaining
+			// Most warm boots finish in the first few seconds. Avoid a
+			// multi-second blind spot here. Back off on slow cold boots.
+			delay := 200 * time.Millisecond
+			switch elapsed := time.Since(start); {
+			case elapsed >= 30*time.Second:
+				delay = 2 * time.Second
+			case elapsed >= 8*time.Second:
+				delay = 500 * time.Millisecond
 			}
 			timer.Reset(delay)
-			if delay < maxDelay {
-				delay *= 2
-				if delay > maxDelay {
-					delay = maxDelay
-				}
-			}
 		}
 	}
 }
@@ -833,7 +976,6 @@ func tune(ctx context.Context, serial string) error {
 		"cmd bluetooth_manager disable",
 		"cmd location set-location-enabled false",
 		"settings put global captive_portal_mode 0",
-		"settings put global verifier_verify_adb_installs 0",
 		"settings put global wifi_scan_always_enabled 0",
 		"settings put global ble_scan_always_enabled 0",
 		"settings put global netstats_enabled 0",
@@ -850,12 +992,18 @@ func tune(ctx context.Context, serial string) error {
 
 // trimList returns the package names embedded for a profile.
 func trimList(p Profile) []string {
-	b, err := trimFS.ReadFile("trim/" + p.Trim + ".txt")
-	if err != nil {
+	var data string
+	switch p.Trim {
+	case "slim":
+		data = slimPackages
+	case "google":
+		data = googlePackages
+	default:
 		return nil
 	}
-	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
+	lines := strings.Split(data, "\n")
+	out := lines[:0]
+	for _, l := range lines {
 		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
 			out = append(out, l)
 		}
@@ -863,22 +1011,37 @@ func trimList(p Profile) []string {
 	return out
 }
 
+// ManagedPackage distinguishes Android --keep items in mixed-platform boots.
+func ManagedPackage(name string) bool {
+	for _, p := range Profiles {
+		for _, pkg := range trimList(p) {
+			if pkg == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func validPkgName(pkg string) bool {
-	return pkgNameRe.MatchString(pkg)
+	// ASCII dotted package names, with no empty segments or shell syntax.
+	dotted, start := false, true
+	for i := 0; i < len(pkg); i++ {
+		c := pkg[i]
+		switch {
+		case c == '.' && !start:
+			dotted, start = true, true
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', i > 0 && ('0' <= c && c <= '9' || c == '_'):
+			start = false
+		default:
+			return false
+		}
+	}
+	return dotted && !start
 }
 
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func filterValidPkgs(pkgs []string) []string {
-	var out []string
-	for _, pkg := range pkgs {
-		if validPkgName(pkg) {
-			out = append(out, pkg)
-		}
-	}
-	return out
 }
 
 func quotedPkgList(pkgs []string) string {
@@ -900,20 +1063,16 @@ func parseDisabledCount(out string) int {
 	return n
 }
 
-func disabledCount(ctx context.Context, serial string) int {
-	out, err := outWithTimeout(ctx, quickTimeout, adb(), "-s", serial, "shell", "pm", "list", "packages", "-d")
-	if err != nil {
-		return 0
-	}
-	return parseDisabledCount(out)
+func disabledCount(ctx context.Context, serial string) (int, error) {
+	out, err := outWithTimeout(ctx, quickTimeout, adb(), "-s", serial, "shell", "pm", "list", "packages", "-d", "--user", "0")
+	return parseDisabledCount(out), err
 }
 
-// keepDelta computes packages in trimPkgs that need enabling or disabling when
-// transitioning from bakedKeep (state inside the snapshot) to wantKeep.
-func keepDelta(trimPkgs, bakedKeep, wantKeep []string) (toEnable, toDisable []string) {
-	baked := make(map[string]bool, len(bakedKeep))
-	for _, k := range bakedKeep {
-		baked[k] = true
+// keepDelta computes changes to installed managed packages in trim-list order.
+func keepDelta(trimPkgs, enabled, wantKeep []string) (toEnable, toDisable []string) {
+	active := make(map[string]bool, len(enabled))
+	for _, k := range enabled {
+		active[k] = true
 	}
 	want := make(map[string]bool, len(wantKeep))
 	for _, k := range wantKeep {
@@ -923,50 +1082,82 @@ func keepDelta(trimPkgs, bakedKeep, wantKeep []string) (toEnable, toDisable []st
 		if !validPkgName(pkg) {
 			continue
 		}
-		if want[pkg] && !baked[pkg] {
+		if want[pkg] && !active[pkg] {
 			toEnable = append(toEnable, pkg)
-		} else if !want[pkg] && baked[pkg] {
+		} else if !want[pkg] && active[pkg] {
 			toDisable = append(toDisable, pkg)
 		}
 	}
 	return toEnable, toDisable
 }
 
-func applyKeepDelta(ctx context.Context, serial string, p Profile, bakedKeep, wantKeep []string) (int, error) {
-	toEnable, toDisable := keepDelta(trimList(p), bakedKeep, wantKeep)
+// Query both lists in one adb shell. An image can omit managed packages,
+// and cold boots preserve changes from earlier boots in /data.
+const packageInventory = "pm list packages -e --user 0 && echo --disabled-- && pm list packages -d --user 0"
+
+func pendingChanges(ctx context.Context, serial string, p Profile, keep []string) ([]string, []string, int, error) {
+	out, err := outWithTimeout(ctx, quickTimeout, adb(), "-s", serial, "shell", packageInventory)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	enabled, disabled, ok := strings.Cut(out, "--disabled--")
+	if !ok || !strings.Contains(enabled, "package:") {
+		return nil, nil, 0, fmt.Errorf("unexpected package manager response")
+	}
+	// Restrict commands to the intersection of the installed and managed
+	// packages. An empty disabled list is normal on a fresh image.
+	managed := trimList(p)
+	installed := listedPackages(managed, out)
+	toEnable, toDisable := keepDelta(installed, listedPackages(installed, enabled), keep)
+	return toEnable, toDisable, parseDisabledCount(disabled), nil
+}
+
+func listedPackages(managed []string, listing string) []string {
+	present := make(map[string]bool)
+	for _, line := range strings.Split(listing, "\n") {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "package:"); ok {
+			present[name] = true
+		}
+	}
+	var result []string
+	for _, name := range managed {
+		if present[name] {
+			result = append(result, name)
+		}
+	}
+	return result
+}
+
+func changePackages(ctx context.Context, serial string, toEnable, toDisable []string) error {
 	var parts []string
 	if len(toEnable) > 0 {
-		parts = append(parts, `for p in `+quotedPkgList(toEnable)+`; do pm enable --user 0 "$p" >/dev/null 2>&1; done`)
+		parts = append(parts, `for p in `+quotedPkgList(toEnable)+`; do pm enable --user 0 "$p" >/dev/null 2>&1 || echo "$p"; done`)
 	}
 	if len(toDisable) > 0 {
-		parts = append(parts, `for p in `+quotedPkgList(toDisable)+`; do pm disable-user --user 0 "$p" >/dev/null 2>&1; done`)
+		parts = append(parts, `for p in `+quotedPkgList(toDisable)+`; do pm disable-user --user 0 "$p" >/dev/null 2>&1 || echo "$p"; done`)
 	}
-	var err error
-	if len(parts) > 0 {
-		_, err = outWithTimeout(ctx, longTimeout, adb(), "-s", serial, "shell", strings.Join(parts, "; "))
+	if len(parts) == 0 {
+		return nil
 	}
-	return disabledCount(ctx, serial), err
+	failed, err := outWithTimeout(ctx, longTimeout, adb(), "-s", serial, "shell", strings.Join(parts, "; "))
+	if err == nil && failed != "" {
+		return fmt.Errorf("package manager rejected changes to %s", strings.Join(strings.Fields(failed), ", "))
+	}
+	return err
 }
 
 // trim disables unneeded packages. Idempotent; persists in /data, so the
 // saving shows fully on the next boot (measured: -16..19% host footprint).
 func trim(ctx context.Context, serial string, p Profile, o Options) (int, error) {
-	keep := make(map[string]bool, len(o.Keep))
-	for _, k := range o.Keep {
-		keep[k] = true
+	toEnable, toDisable, count, err := pendingChanges(ctx, serial, p, o.Keep)
+	if err != nil || len(toEnable)+len(toDisable) == 0 {
+		return count, err
 	}
-	var pkgs []string
-	for _, pkg := range trimList(p) {
-		if !keep[pkg] && validPkgName(pkg) {
-			pkgs = append(pkgs, pkg)
-		}
+	if err := changePackages(ctx, serial, toEnable, toDisable); err != nil {
+		n, _ := disabledCount(ctx, serial)
+		return n, err
 	}
-	var err error
-	if len(pkgs) > 0 {
-		script := `for p in ` + quotedPkgList(pkgs) + `; do pm disable-user --user 0 "$p" >/dev/null 2>&1; done`
-		_, err = outWithTimeout(ctx, longTimeout, adb(), "-s", serial, "shell", script)
-	}
-	return disabledCount(ctx, serial), err
+	return disabledCount(ctx, serial)
 }
 
 // Restore re-enables every package the profile would trim (undo of trim).
@@ -974,18 +1165,21 @@ func Restore(ctx context.Context, p Profile) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s := serialContext(ctx, p)
+	s, err := serialContext(ctx, p)
+	if err != nil {
+		return err
+	}
 	if s == "" {
 		return fmt.Errorf("%s: not running (restore works on a running emulator)", p.Name)
 	}
-	pkgs := filterValidPkgs(trimList(p))
-	if len(pkgs) > 0 {
-		script := `for p in ` + quotedPkgList(pkgs) + `; do pm enable --user 0 "$p" >/dev/null 2>&1; done`
-		if _, err := outWithTimeout(ctx, longTimeout, adb(), "-s", s, "shell", script); err != nil {
-			return fmt.Errorf("%s: restore packages: %w", p.Name, err)
-		}
+	pkgs, _, _, err := pendingChanges(ctx, s, p, trimList(p))
+	if err == nil {
+		err = changePackages(ctx, s, pkgs, nil)
 	}
-	fmt.Printf("%s: re-enabled %d packages\n", p.Name, len(pkgs))
+	if err != nil {
+		return fmt.Errorf("%s: restore packages: %w", p.Name, err)
+	}
+	fmt.Fprintf(sh.Progress(ctx), "%s: re-enabled %d packages\n", p.Name, len(pkgs))
 	return nil
 }
 
@@ -1022,31 +1216,36 @@ func Bake(ctx context.Context, p Profile, o Options) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if serialContext(ctx, p) != "" {
+	if s, err := serialContext(ctx, p); err != nil {
+		return err
+	} else if s != "" {
 		if err := Down(ctx, p); err != nil {
 			return fmt.Errorf("%s: stop running emulator before bake: %w", p.Name, err)
 		}
 	}
-	fmt.Printf("%s: baking golden snapshot (cold boot + slim + save)\n", p.Name)
+	fmt.Fprintf(sh.Progress(ctx), "%s: baking golden snapshot (cold boot + slim + save)\n", p.Name)
 	// Drop the old marker before saving: a failed cold boot or snapshot save
 	// must not leave a stale marker pointing at the previous snapshot.
-	_ = os.Remove(bakedMarker(p))
-	if err := Up(ctx, p, Options{Headless: true, Cold: true, LowCPU: o.LowCPU, API: o.API, Keep: o.Keep}); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	stopped := false
+	if err := os.Remove(bakedMarker(p)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	s, err := up(ctx, p, Options{Headless: true, Cold: true, LowCPU: o.LowCPU, API: o.API, Keep: o.Keep}, true)
+	// A failed profile application still owns a booted emulator.
+	stopped := s == ""
 	defer func() {
 		if !stopped {
-			cleanCtx, cancel := context.WithTimeout(context.Background(), downTimeout+quickTimeout)
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), downTimeout+quickTimeout)
 			defer cancel()
 			_ = Down(cleanCtx, p)
 		}
 	}()
-
-	s := serialContext(ctx, p)
-	if s == "" {
-		return fmt.Errorf("%s: emulator serial disappeared after boot", p.Name)
+	if err != nil {
+		return err
 	}
+
 	// Package manager persists disable/enable changes with a delayed write
 	// (~10 s on Android 13+). Wait so the on-disk /data state matches the
 	// snapshot, otherwise a later cold boot (--cold) sees stale packages.
@@ -1061,7 +1260,10 @@ func Bake(ctx context.Context, p Profile, o Options) error {
 		}
 		return fmt.Errorf("save snapshot: %w", err)
 	}
-	fmt.Printf("%s: snapshot saved (%s)\n", p.Name, GoldenSnapshot)
+	if !snapshotFilesPresent(p) {
+		return fmt.Errorf("%s: snapshot save incomplete, missing metadata or RAM", p.Name)
+	}
+	fmt.Fprintf(sh.Progress(ctx), "%s: snapshot saved (%s)\n", p.Name, GoldenSnapshot)
 	meta := bakedMeta{
 		Snapshot: GoldenSnapshot,
 		API:      o.api(),
@@ -1071,17 +1273,21 @@ func Bake(ctx context.Context, p Profile, o Options) error {
 	if err := writeBakedMeta(p, meta); err != nil {
 		return err
 	}
-	stopped = true
-	return Down(ctx, p)
+	err = Down(ctx, p)
+	stopped = err == nil
+	return err
 }
 
 func Down(ctx context.Context, p Profile) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s := serialContext(ctx, p)
+	s, err := serialContext(ctx, p)
+	if err != nil {
+		return err
+	}
 	if s == "" {
-		fmt.Printf("%s: not running\n", p.Name)
+		fmt.Fprintf(sh.Progress(ctx), "%s: not running\n", p.Name)
 		return nil
 	}
 	out, err := outWithTimeout(ctx, quickTimeout, adb(), "-s", s, "emu", "kill")
@@ -1096,7 +1302,9 @@ func Down(ctx context.Context, p Profile) error {
 		// Poll only `adb devices` for the known serial disappearing; no
 		// per-device `emu avd name` resolution on each poll.
 		present := false
-		if serials, err := adbDeviceSerials(ctx); err == nil {
+		if serials, err := adbDeviceSerials(ctx, true); err != nil {
+			return err
+		} else {
 			for _, x := range serials {
 				if x == s {
 					present = true
@@ -1105,7 +1313,7 @@ func Down(ctx context.Context, p Profile) error {
 			}
 		}
 		if !present {
-			fmt.Printf("%s: stopped\n", p.Name)
+			fmt.Fprintf(sh.Progress(ctx), "%s: stopped\n", p.Name)
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -1123,20 +1331,23 @@ func Status(p Profile) string {
 }
 
 func StatusWith(p Profile, serials map[string]string, adbErr error) string {
-	if adbErr != nil {
-		return fmt.Sprintf("unknown (adb error: %v)", adbErr)
-	}
-	if s := serials[p.AVD]; s != "" {
-		suffix := ""
-		if hasSnapshot(p) {
-			suffix = ", snapshot ready"
+	return Describe(p, serials, adbErr).Text()
+}
+
+// Text formats the same state used in the JSON response.
+func (st ProfileState) Text() string {
+	switch st.State {
+	case "unknown":
+		return "unknown (adb error: " + st.Error + ")"
+	case "running":
+		if st.SnapshotReady {
+			return "running (" + st.Serial + ", snapshot ready)"
 		}
-		return "running (" + s + suffix + ")"
-	}
-	if !avdExists(p) {
+		return "running (" + st.Serial + ")"
+	case "not-set-up":
 		return "not set up"
 	}
-	if hasSnapshot(p) {
+	if st.SnapshotReady {
 		return "stopped (snapshot ready)"
 	}
 	return "stopped"
@@ -1255,8 +1466,9 @@ func MeasureWith(ctx context.Context, p Profile, serial string) (mem, cpu, guest
 					go func() {
 						defer wg.Done()
 						if out, err := outWithTimeout(ctx, quickTimeout, "footprint", "-p", pid); err == nil {
-							if m := physFootprintRe.FindStringSubmatch(out); m != nil {
-								mem = strings.TrimSpace(m[1])
+							if _, rest, ok := strings.Cut(out, "phys_footprint:"); ok {
+								line, _, _ := strings.Cut(rest, "\n")
+								mem = strings.TrimSpace(line)
 							}
 						}
 					}()

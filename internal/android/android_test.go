@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPatchConfig(t *testing.T) {
@@ -211,7 +212,7 @@ func TestKeepDelta(t *testing.T) {
 		t.Errorf("identical keep: got enable=%v disable=%v, want empty", en, dis)
 	}
 
-	// Baked with {one, two}, want {two, three, unknown} -> enable {three}, disable {one}.
+	// Enabled {one, two}, want {two, three, unknown} -> enable {three}, disable {one}.
 	en, dis = keepDelta(trimPkgs, []string{"com.a.one", "com.a.two"}, []string{"com.a.two", "com.a.three", "com.other.pkg"})
 	if strings.Join(en, ",") != "com.a.three" {
 		t.Errorf("toEnable = %v, want [com.a.three]", en)
@@ -220,7 +221,7 @@ func TestKeepDelta(t *testing.T) {
 		t.Errorf("toDisable = %v, want [com.a.one]", dis)
 	}
 
-	// Legacy baked (empty keep) -> want {one, four} -> enable {one, four}, disable empty.
+	// No enabled packages -> want {one, four} -> enable {one, four}, disable empty.
 	en, dis = keepDelta(trimPkgs, nil, []string{"com.a.one", "com.a.four"})
 	if strings.Join(en, ",") != "com.a.one,com.a.four" || len(dis) != 0 {
 		t.Errorf("legacy delta: enable=%v disable=%v", en, dis)
@@ -279,12 +280,41 @@ func TestBakedMetaReadWriteAndHasSnapshot(t *testing.T) {
 		t.Error("hasSnapshot should be false when snapshot dir is empty")
 	}
 
-	// Non-empty snapshot dir -> true.
+	// An interrupted save can leave ancillary files or empty metadata.
+	for _, name := range []string{"hardware.ini", "snapshot.pb"} {
+		if err := os.WriteFile(filepath.Join(sdir, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if hasSnapshot(p) {
+			t.Fatalf("incomplete snapshot accepted with %s", name)
+		}
+	}
 	if err := os.WriteFile(filepath.Join(sdir, "snapshot.pb"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if hasSnapshot(p) {
+		t.Fatal("accepted snapshot metadata without RAM")
+	}
+	if err := os.WriteFile(filepath.Join(sdir, "ram.bin"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if !hasSnapshot(p) {
-		t.Error("hasSnapshot should be true when marker and non-empty snapshot dir exist")
+		t.Error("expected snapshot with marker, metadata and RAM")
+	}
+}
+
+func TestFullStartup(t *testing.T) {
+	for _, msg := range []string{
+		"USER_INFO | Emulator is performing a full startup. This may take upto two minutes, or more.",
+		"WARNING | Failed to load snapshot 'slimulator_clean'",
+		"INFO | Boot completed in 5411 ms",
+	} {
+		if !fullStartup(msg) {
+			t.Errorf("cold boot missed for %q", msg)
+		}
+	}
+	if fullStartup("INFO | Successfully loaded snapshot 'slimulator_clean' using 335 ms") || fullStartup("") {
+		t.Fatal("unexpected cold boot detection")
 	}
 }
 
@@ -334,7 +364,13 @@ func TestTrimLists(t *testing.T) {
 			}
 			seen[pkg] = true
 			// The home screen and core UI must never be trimmed.
-			for _, bad := range []string{"com.android.systemui", "com.google.android.gms", "com.android.settings", "nexuslauncher", "com.android.phone"} {
+			for _, bad := range []string{"com.android.systemui", "com.google.android.gms", "com.android.settings", "nexuslauncher", "com.android.phone",
+				"com.android.nfc", "com.google.android.nfc", "com.android.apps.tag", "com.android.appsearch.apk",
+				"com.android.adservices.api", "com.android.DeviceAsWebcam", "com.android.fakesystemapp",
+				"com.android.webview", "com.google.android.webview", "com.android.launcher3",
+				"com.android.sdksandbox", "com.google.android.sdksandbox",
+				"com.android.networkstack", "com.google.android.networkstack", "com.android.networkstack.tethering",
+			} {
 				if pkg == bad || strings.HasSuffix(pkg, bad) {
 					t.Errorf("%s trims essential package %s", p.Name, pkg)
 				}
@@ -428,10 +464,11 @@ func TestStatusWith(t *testing.T) {
 		t.Errorf("StatusWith running = %q", got)
 	}
 
-	// Marker + non-empty snapshot dir -> snapshot ready.
+	// Marker + metadata + RAM -> snapshot ready.
 	_ = writeBakedMeta(p, bakedMeta{Snapshot: GoldenSnapshot})
 	_ = os.MkdirAll(snapshotDir(p), 0o755)
 	_ = os.WriteFile(filepath.Join(snapshotDir(p), "snapshot.pb"), []byte("1"), 0o644)
+	_ = os.WriteFile(filepath.Join(snapshotDir(p), "ram.bin"), []byte("1"), 0o644)
 	if got := StatusWith(p, map[string]string{}, nil); got != "stopped (snapshot ready)" {
 		t.Errorf("StatusWith stopped snapshot = %q", got)
 	}
@@ -513,6 +550,10 @@ func TestUpEmulatorImmediateCrashReportsLogTail(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := os.WriteFile(filepath.Join(avdDir, p.AVD+".avd", "config.ini"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// Mock adb: no running emulators.
 	adbPath := filepath.Join(sdk, "platform-tools", "adb")
 	_ = os.MkdirAll(filepath.Dir(adbPath), 0o755)
@@ -523,11 +564,274 @@ func TestUpEmulatorImmediateCrashReportsLogTail(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(emuPath), 0o755)
 	_ = os.WriteFile(emuPath, []byte("#!/bin/sh\necho 'FATAL: gpu init failed' >&2\nexit 1\n"), 0o755)
 
-	err := Up(context.Background(), p, Options{Headless: true})
+	_, err := Up(context.Background(), p, Options{Headless: true})
 	if err == nil {
 		t.Fatal("expected Up to fail when emulator crashes immediately")
 	}
 	if !strings.Contains(err.Error(), "FATAL: gpu init failed") {
 		t.Errorf("expected log tail in error, got: %v", err)
+	}
+}
+
+func TestSetupReusesAVDAndGuardsRecreation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mocks")
+	}
+	dir := t.TempDir()
+	t.Setenv("ANDROID_HOME", dir)
+	t.Setenv("ANDROID_AVD_HOME", filepath.Join(dir, "avds"))
+	t.Setenv("HOME", dir)
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := Profiles[0]
+	config := filepath.Join(avdHome(), p.AVD+".avd", "config.ini")
+	write(config, "image.sysdir.1=system-images/android-"+DefaultAPI+"/"+p.Tag+"/"+abi()+"/\ncustom=yes\n")
+	write(bakedMarker(p), GoldenSnapshot)
+	write(emulator(), "#!/bin/sh\nexit 1\n")
+	write(tool("cmdline-tools", "latest", "bin", "sdkmanager"), "#!/bin/sh\nexit 1\n")
+	write(tool("cmdline-tools", "latest", "bin", "avdmanager"), "#!/bin/sh\necho \"$*\" >> \"$HOME/create\"\n")
+	if err := os.MkdirAll(tool("system-images", "android-"+DefaultAPI, p.Tag, abi()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	empty := "#!/bin/sh\necho 'List of devices attached'\n"
+	write(adb(), empty)
+	if err := Setup(ctx, p, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(config); err != nil || !strings.Contains(string(b), "custom=yes") {
+		t.Fatal("custom AVD configuration lost")
+	}
+	if err := Setup(ctx, p, Options{API: "36"}); err == nil || !strings.Contains(err.Error(), "--recreate") {
+		t.Fatalf("mismatched API: %v", err)
+	}
+	for _, script := range []string{
+		"#!/bin/sh\nexit 1\n",
+		"#!/bin/sh\necho unexpected\n",
+		empty + "if [ \"$1\" = devices ]; then echo 'emulator-5554 offline'; else exit 1; fi\n",
+		"#!/bin/sh\nif [ \"$1\" = devices ]; then printf 'List of devices attached\\nemulator-5554 device\\n'; else echo 'KO: error'; fi\n",
+	} {
+		write(adb(), script)
+		if err := Setup(ctx, p, Options{Recreate: true}); err == nil {
+			t.Fatalf("unsafe recreate with adb script %q", script)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "create")); !os.IsNotExist(err) {
+		t.Fatalf("avdmanager ran without a safe opt-in: %v", err)
+	}
+	if !avdExists(p) {
+		t.Fatal("existing device was lost")
+	}
+	if _, ok := readBakedMeta(p); !ok {
+		t.Fatal("existing snapshot was lost")
+	}
+	write(adb(), empty)
+	if err := Setup(ctx, p, Options{Recreate: true}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "create")); err != nil || !strings.Contains(string(b), "--force") {
+		t.Fatalf("missing explicit force: %q %v", b, err)
+	}
+	if _, ok := readBakedMeta(p); ok {
+		t.Fatal("old marker survived recreation")
+	}
+}
+
+func TestDiscoveryFailureIsNotStopped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock")
+	}
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("ANDROID_HOME", dir)
+	t.Setenv("ANDROID_AVD_HOME", filepath.Join(dir, "avds"))
+	if err := os.MkdirAll(filepath.Dir(adb()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(adb(), []byte("#!/bin/sh\necho 'adb unavailable' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, p := context.Background(), Profiles[0]
+	_, upErr := Up(ctx, p, Options{})
+	for _, err := range []error{upErr, Down(ctx, p), Restore(ctx, p), Bake(ctx, p, Options{})} {
+		if err == nil || !strings.Contains(err.Error(), "adb unavailable") {
+			t.Errorf("lost adb failure: %v", err)
+		}
+	}
+}
+
+func TestPackageSyntax(t *testing.T) {
+	for _, s := range []string{"", "one", "a.", "a..b", "a.b;true", "a.b\n", "foo.bar'", "α.beta", "0.foo", "_x.foo", "a.$b"} {
+		if validPkgName(s) {
+			t.Errorf("accepted package %q", s)
+		}
+	}
+	for _, s := range []string{"com.example.app", "com.Android.hello_1", "foo.1_x"} {
+		if !validPkgName(s) {
+			t.Errorf("rejected package %q", s)
+		}
+	}
+}
+
+func TestTrimReenablesKeptPackages(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock")
+	}
+	dir := t.TempDir()
+	t.Setenv("ANDROID_HOME", dir)
+	t.Setenv("HOME", dir)
+	if err := os.MkdirAll(filepath.Dir(adb()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+case "$4" in
+  *--disabled--*) printf 'package:com.android.bluetoothmidiservice\npackage:com.unknown\n--disabled--\npackage:com.android.bips\npackage:com.android.calendar\n';;
+  pm) echo 'package:com.android.calendar';;
+  *) echo "$4" > "$HOME/script";;
+esac
+`
+	if err := os.WriteFile(adb(), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := Profiles[0]
+	keep := "com.android.bips"
+	if !ManagedPackage(keep) || ManagedPackage("com.apple.akd") {
+		t.Fatal("mixed-platform keep detection")
+	}
+	n, err := trim(context.Background(), "emulator-5554", p, Options{Keep: []string{keep, "com.apple.akd", "com.unknown"}})
+	if err != nil || n != 1 {
+		t.Fatalf("disabled count %d, %v", n, err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "script"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if !strings.HasPrefix(s, "for p in '"+keep+"'; do pm enable") || !strings.Contains(s, "for p in 'com.android.bluetoothmidiservice'; do pm disable-user") || strings.Count(s, "'") != 4 {
+		t.Errorf("unexpected package script: %s", s)
+	}
+	if err := os.Remove(filepath.Join(dir, "script")); err != nil {
+		t.Fatal(err)
+	}
+	// The only enabled managed package is explicitly kept.
+	n, err = trim(context.Background(), "emulator-5554", p, Options{Keep: []string{"com.android.bluetoothmidiservice"}})
+	if err != nil || n != 2 {
+		t.Fatalf("unchanged inventory: %d, %v", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "script")); !os.IsNotExist(err) {
+		t.Fatal("sent redundant package changes")
+	}
+}
+
+func mockProfileBoot(t *testing.T, p Profile) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock")
+	}
+	dir := t.TempDir()
+	t.Setenv("ANDROID_HOME", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("ANDROID_AVD_HOME", filepath.Join(dir, "avd"))
+	t.Setenv("MOCK_AVD", p.AVD)
+	t.Setenv("REJECT_DRAWING", "0")
+	t.Setenv("REJECT_TRIM", "0")
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(avdHome(), p.AVD+".avd", "config.ini"), "")
+	write(emulator(), `#!/bin/sh
+: > "$HOME/started"
+while [ -f "$HOME/started" ]; do sleep 0.1; done
+`)
+	write(adb(), `#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$*" in
+  devices)
+    echo "List of devices attached"
+    if [ -f "$HOME/started" ]; then echo "emulator-5554 device"; fi ;;
+  *"emu avd name") echo "$MOCK_AVD" ;;
+  *"emu kill") rm -f "$HOME/started" ;;
+  *sys.boot_completed*) printf '17\npackage:/system/framework/framework-res.apk\n' ;;
+  *"setprop debug.hwui.drawing_enabled 1"*"getprop debug.hwui.drawing_enabled"*) exit "$REJECT_DRAWING" ;;
+  *"settings put"*) exit 0 ;;
+  *--disabled--*) printf 'package:com.android.calendar\n--disabled--\n' ;;
+  *"pm disable-user"*) if [ "$REJECT_TRIM" = 1 ]; then echo "com.android.calendar"; fi ;;
+  *"pm list packages -d"*) exit 0 ;;
+  *) exit 1 ;;
+esac
+`)
+	return filepath.Join(dir, "calls")
+}
+
+func TestBakeRejectsIncompleteProfile(t *testing.T) {
+	for _, tc := range []struct{ reject, message string }{
+		{"REJECT_TRIM", "rejected changes to com.android.calendar"},
+		{"REJECT_DRAWING", "could not enable ATD drawing"},
+	} {
+		t.Run(tc.reject, func(t *testing.T) {
+			p := Profiles[0]
+			calls := mockProfileBoot(t, p)
+			t.Setenv(tc.reject, "1")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := Bake(ctx, p, Options{})
+			if err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("expected %s, got %v", tc.message, err)
+			}
+			b, err := os.ReadFile(calls)
+			if err != nil || !strings.Contains(string(b), "emu kill") || strings.Contains(string(b), "snapshot save") || strings.Contains(string(b), "verifier_verify_adb_installs") {
+				t.Fatalf("unexpected calls %q, %v", b, err)
+			}
+			if _, err := os.Stat(bakedMarker(p)); !os.IsNotExist(err) {
+				t.Fatalf("marker for incomplete bake: %v", err)
+			}
+		})
+	}
+}
+
+func TestSnapshotReconcilesLivePackageState(t *testing.T) {
+	for _, p := range Profiles {
+		t.Run(p.Name, func(t *testing.T) {
+			calls := mockProfileBoot(t, p)
+			if err := writeBakedMeta(p, bakedMeta{Snapshot: GoldenSnapshot}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(snapshotDir(p), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"snapshot.pb", "ram.bin"} {
+				if err := os.WriteFile(filepath.Join(snapshotDir(p), name), []byte("data"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := Up(ctx, p, Options{Headless: true}); err != nil {
+				t.Fatal(err)
+			}
+			if err := Down(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(calls)
+			if err != nil || !strings.Contains(string(b), "for p in 'com.android.calendar'; do pm disable-user") || strings.Contains(string(b), "settings put") {
+				t.Fatalf("unexpected snapshot calls %q, %v", b, err)
+			}
+			if enabled := strings.Contains(string(b), "setprop debug.hwui.drawing_enabled 1"); enabled != (p.Name == "android-slim") {
+				t.Fatalf("unexpected HWUI override for %s: %q", p.Name, b)
+			}
+		})
 	}
 }

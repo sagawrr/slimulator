@@ -41,7 +41,6 @@ com.android.providers.userdictionary
 com.android.quicksearchbox
 com.android.rkpdapp
 com.android.safetycenter.resources
-com.android.sdksandbox
 com.android.simappdialog
 com.android.soundpicker
 com.android.stk

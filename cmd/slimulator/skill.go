@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -12,14 +11,11 @@ import (
 	"github.com/sagawrr/slimulator/skills"
 )
 
-// stubMarker identifies a file installed by `slimulator skill setup`; remove
-// only touches files that still contain it.
-const stubMarker = "slimulator-stub:"
-
 var validAgents = []string{"claude-code", "codex", "cursor", "gemini", "copilot", "opencode", "agents"}
 
 type skillTarget struct {
 	Path string
+	base string
 }
 
 // runSkill handles `slimulator skill [setup|remove|status]` and `slimulator init`
@@ -99,7 +95,7 @@ func skillTargets(p parsedArgs) ([]skillTarget, string, error) {
 		if err != nil {
 			return nil, "", fmt.Errorf("cannot locate home directory: %w", err)
 		}
-		base = home
+		base = filepath.Clean(home)
 	}
 
 	includeClaude := wantClaude && (explicit || p.project)
@@ -112,15 +108,74 @@ func skillTargets(p parsedArgs) ([]skillTarget, string, error) {
 	var targets []skillTarget
 	if includeClaude {
 		targets = append(targets, skillTarget{
-			Path: filepath.Join(base, ".claude", "skills", "slimulator", "SKILL.md"),
+			base: base, Path: filepath.Join(base, ".claude", "skills", "slimulator", "SKILL.md"),
 		})
 	}
 	if wantShared {
 		targets = append(targets, skillTarget{
-			Path: filepath.Join(base, ".agents", "skills", "slimulator", "SKILL.md"),
+			base: base, Path: filepath.Join(base, ".agents", "skills", "slimulator", "SKILL.md"),
 		})
 	}
 	return targets, scope, nil
+}
+
+// inspect treats anything except the exact bundled stub as user-owned.
+// Check each directory below the scope root before following a project path.
+func (t skillTarget) inspect() (skillTargetStatus, error) {
+	row := skillTargetStatus{Path: t.Path}
+	rel, err := filepath.Rel(t.base, filepath.Dir(t.Path))
+	if err != nil {
+		return row, err
+	}
+	dir := t.base
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			return row, nil
+		}
+		if err != nil {
+			return row, err
+		}
+		if !info.IsDir() {
+			return row, fmt.Errorf("refusing skill path through symlink or non-directory %s", dir)
+		}
+	}
+	info, err := os.Lstat(t.Path)
+	if os.IsNotExist(err) {
+		return row, nil
+	}
+	if err != nil {
+		return row, err
+	}
+	row.Installed = true
+	if info.Mode().IsRegular() && info.Size() == int64(len(skills.SlimulatorStub)) {
+		b, err := os.ReadFile(t.Path)
+		if err != nil {
+			return row, err
+		}
+		row.Current = string(b) == skills.SlimulatorStub
+	}
+	return row, nil
+}
+
+func (t skillTarget) install() error {
+	if err := os.MkdirAll(filepath.Dir(t.Path), 0o755); err != nil {
+		return err
+	}
+	// An intervening install or a newly created link must never be truncated.
+	f, err := os.OpenFile(t.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(skills.SlimulatorStub)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(t.Path)
+	}
+	return err
 }
 
 func skillSetup(p parsedArgs, stdout io.Writer) (any, []error) {
@@ -129,13 +184,18 @@ func skillSetup(p parsedArgs, stdout io.Writer) (any, []error) {
 		return nil, []error{err}
 	}
 	installed := []string{}
+	skipped := []string{}
 	var errs []error
 	for _, t := range targets {
-		if err := os.MkdirAll(filepath.Dir(t.Path), 0o755); err != nil {
-			errs = append(errs, fmt.Errorf("install skill: %w", err))
+		row, err := t.inspect()
+		if err == nil && row.Installed && !row.Current {
+			skipped = append(skipped, t.Path)
 			continue
 		}
-		if err := os.WriteFile(t.Path, []byte(skills.SlimulatorStub), 0o644); err != nil {
+		if err == nil && !row.Current {
+			err = t.install()
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("install skill: %w", err))
 			continue
 		}
@@ -145,11 +205,14 @@ func skillSetup(p parsedArgs, stdout io.Writer) (any, []error) {
 		for _, path := range installed {
 			fmt.Fprintf(stdout, "installed %s\n", path)
 		}
+		for _, path := range skipped {
+			fmt.Fprintf(stdout, "skipped %s (existing file left unchanged)\n", path)
+		}
 		if len(installed) > 0 {
 			fmt.Fprintln(stdout, "done: AI coding agents (Claude Code, Codex, Cursor, Gemini CLI, Copilot, opencode, ...) will discover slimulator; restart a running agent to pick it up")
 		}
 	}
-	return map[string]any{"installed": installed, "scope": scope}, errs
+	return map[string]any{"installed": installed, "scope": scope, "skipped": skipped}, errs
 }
 
 func skillRemove(p parsedArgs, stdout io.Writer) (any, []error) {
@@ -161,15 +224,15 @@ func skillRemove(p parsedArgs, stdout io.Writer) (any, []error) {
 	skipped := []string{}
 	var errs []error
 	for _, t := range targets {
-		b, err := os.ReadFile(t.Path)
-		if os.IsNotExist(err) {
-			continue
-		}
+		row, err := t.inspect()
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if !bytes.Contains(b, []byte(stubMarker)) {
+		if !row.Installed {
+			continue
+		}
+		if !row.Current {
 			skipped = append(skipped, t.Path)
 			continue
 		}
@@ -202,13 +265,13 @@ func skillStatus(p parsedArgs, stdout io.Writer) (any, []error) {
 	if err != nil {
 		return nil, []error{err}
 	}
-	stub := []byte(skills.SlimulatorStub)
+	var errs []error
 	rows := make([]skillTargetStatus, 0, len(targets))
 	for _, t := range targets {
-		row := skillTargetStatus{Path: t.Path}
-		if b, err := os.ReadFile(t.Path); err == nil {
-			row.Installed = true
-			row.Current = bytes.Equal(b, stub)
+		row, err := t.inspect()
+		if err != nil {
+			errs = append(errs, err)
+			continue
 		}
 		rows = append(rows, row)
 	}
@@ -224,5 +287,5 @@ func skillStatus(p parsedArgs, stdout io.Writer) (any, []error) {
 			}
 		}
 	}
-	return map[string]any{"targets": rows}, nil
+	return map[string]any{"targets": rows}, errs
 }
