@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: AI agent & CI guide
+    url: https://github.com/sagawrr/slimulator/blob/main/docs/agents.md
+    about: Recipes for Claude Code, Codex, Cursor, GitHub Actions, JSON output, and troubleshooting

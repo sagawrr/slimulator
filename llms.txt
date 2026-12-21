@@ -1,21 +1,24 @@
 # slimulator
 
-> Zero-dependency Go CLI that boots slim Android emulators and iOS simulators: snapshot-restored boots in ~4 s, ~2.25 GB Android / 672 MB iOS footprints, debloated with golden snapshots, and single-APK runs via Google apksim with no emulator.
+> Zero-dependency Go CLI for lightweight Android emulators and iOS simulators: 2.25 GB Android with 4 s golden-snapshot boots (vs ~7.8 GB stock), 672 MB iOS with 1–2% idle CPU (254 launchd daemons disabled), and 203 MB single-APK runs via Google apksim with no emulator. Headless and JSON-first for AI coding agents and CI/CD.
 
-slimulator gives you one command per pre-tuned profile: `setup` creates the
-AVD/simulator, `bake` cold-boots and slims Android into a golden snapshot,
-`up` boots it headlessly in seconds and prints a device id, `measure` reports
-host memory/CPU, and `apksim` runs one APK natively in ~200 MB. Every command
-speaks a stable JSON envelope for agents and CI.
+- **Repository:** https://github.com/sagawrr/slimulator
+- **Install:** `go install github.com/sagawrr/slimulator/cmd/slimulator@latest`
+- **Profiles:** `android-slim` (2.25 GB, 4 s snapshot boot), `android-google` (3.2 GB, Google APIs), `iphone-18` (672 MB, 1–2% idle CPU), `iphone-duo`, `apksim <app.apk>` (203 MB, ~0.5 s, no emulator)
+- **Groups:** `android`, `ios`, `all`
+- **Core commands:** `setup`, `bake`, `up`, `down`, `restore`, `measure`, `status`, `logs`, `apksim`, `profiles`, `skill`, `init`, `doctor`, `version`
+- **Automation contract:** `--json` (or `SLIMULATOR_OUTPUT=json`) prints one JSON envelope (`schema_version: 1`) on stdout; `up -q` prints only device IDs (adb serial / iOS UDID); `up` auto-detects AI agents, CI, and non-TTY stdout to boot headlessly.
+- **Exit codes:** `0` ok, `1` runtime error, `2` usage, `3` not set up / not running, `124` timeout, `130` interrupted.
 
 ## Docs
 
-- [README.md](README.md): overview, measured results, requirements, quick start, CLI reference
-- [AGENTS.md](AGENTS.md): guide for coding agents working on the slimulator repo (architecture, CLI contract, hard-won gotchas)
-- [docs/agents.md](docs/agents.md): using slimulator from AI agents and CI (JSON envelope, exit codes, recipes, GitHub Actions)
-- [skills/slimulator/SKILL.md](skills/slimulator/SKILL.md): the embedded agent skill (`slimulator skill` prints it; `slimulator skill setup` installs it)
-- [CONTRIBUTING.md](CONTRIBUTING.md): development setup, test suite, PR guidelines
+- [README.md](https://github.com/sagawrr/slimulator/blob/main/README.md): Overview, stock-vs-slim benchmarks, install, quick start, CLI reference, AI agent setup, how it works, FAQ
+- [docs/agents.md](https://github.com/sagawrr/slimulator/blob/main/docs/agents.md): Using slimulator from AI coding agents and CI (JSON schema, exit codes, adb/simctl/apksim recipes, GitHub Actions workflows, troubleshooting)
+- [skills/slimulator/SKILL.md](https://github.com/sagawrr/slimulator/blob/main/skills/slimulator/SKILL.md): Embedded agent skill (`slimulator skill` prints it; `slimulator skill setup` installs it for Claude Code, Codex, Cursor, Gemini CLI, Copilot, opencode)
+- [AGENTS.md](https://github.com/sagawrr/slimulator/blob/main/AGENTS.md): Contributor guide for coding agents developing slimulator (architecture, CLI contract, trim-list and daemon gotchas)
+- [CONTRIBUTING.md](https://github.com/sagawrr/slimulator/blob/main/CONTRIBUTING.md): Development workflow, pure-Go test suite, PR guidelines
 
 ## Optional
 
-- [LICENSE](LICENSE): MIT license
+- [SECURITY.md](https://github.com/sagawrr/slimulator/blob/main/SECURITY.md): Security policy and vulnerability reporting
+- [LICENSE](https://github.com/sagawrr/slimulator/blob/main/LICENSE): MIT License

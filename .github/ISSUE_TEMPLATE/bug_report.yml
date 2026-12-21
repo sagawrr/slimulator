@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a boot hang, crash, unexpected footprint, or CLI bug
+labels: ["bug"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: OS, chip, and tool versions
+      placeholder: "macOS 27.3 (Apple M4 Pro), Go 1.22, Xcode 27.3 / Android API 37.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Profile
+      options:
+        - android-slim
+        - android-google
+        - iphone-18
+        - iphone-duo
+        - apksim
+        - other / CLI
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Command and reproduction steps
+      placeholder: "slimulator up android-slim --cold"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: slimulator doctor & status output
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Output of `slimulator logs <profile> -n 100` (Android) or `simctl` output (iOS)
+      render: text

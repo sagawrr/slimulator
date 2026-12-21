@@ -1,0 +1,18 @@
+name: Feature or profile request
+description: Propose a new simulator profile, trim rule, or CLI capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      placeholder: What workflow, device, or footprint target is missing?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      placeholder: CLI flags, profile config, or measured before/after numbers if applicable
+    validations:
+      required: true
